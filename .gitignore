@@ -1,0 +1,7 @@
+.venv/
+data/
+runs/*
+!runs/*/
+runs/*/*
+!runs/*/RESULTS.txt
+__pycache__/
