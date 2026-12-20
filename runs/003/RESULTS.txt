@@ -1,0 +1,73 @@
+3 seed(s); batch sizes 1x and 4x
+
+Minibatch noise eps (all params):
+  step     0  1x 0.111   4x 0.056
+  step   250  1x 0.663   4x 0.324
+  step  1000  1x 1.062   4x 0.524
+  step  2000  1x 1.818   4x 0.906
+
+End-to-end low-rank backward, mode=oracle: noise inflation of the gradient (all params), 1x / 4x batch
+                         r4            r8           r16           r32           r64
+  step     0      6.29/12.07    5.67/10.63    2.85/ 4.84    1.38/ 2.10    1.11/ 1.33
+  step   250      1.90/ 3.25    1.84/ 3.15    1.62/ 2.44    1.28/ 1.72    1.10/ 1.27
+  step  1000      1.64/ 2.26    1.62/ 2.22    1.58/ 2.17    1.52/ 2.01    1.40/ 1.80
+  step  2000      1.53/ 1.77    1.52/ 1.76    1.51/ 1.74    1.48/ 1.69    1.41/ 1.60
+  relative error at 4x, per parameter group, last step:
+       all: r4=1.32  r8=1.31  r16=1.29  r32=1.23  r64=1.13
+       qkv: r4=1.24  r8=1.25  r16=1.24  r32=1.20  r64=1.11
+      proj: r4=1.36  r8=1.35  r16=1.35  r32=1.29  r64=1.16
+        fc: r4=1.43  r8=1.42  r16=1.40  r32=1.35  r64=1.23
+       out: r4=1.34  r8=1.33  r16=1.30  r32=1.24  r64=1.12
+      head: r4=1.17  r8=0.92  r16=0.63  r32=0.00  r64=0.00
+     embed: r4=1.44  r8=1.42  r16=1.41  r32=1.34  r64=1.25
+     norms: r4=1.27  r8=1.26  r16=1.25  r32=1.18  r64=1.06
+
+End-to-end low-rank backward, mode=sketch: noise inflation of the gradient (all params), 1x / 4x batch
+                         r4            r8           r16           r32           r64
+  step     0      6.96/12.67    6.30/ 9.63    3.88/ 5.91    1.78/ 2.45    1.20/ 1.45
+  step   250      1.86/ 3.18    1.88/ 3.16    1.72/ 2.73    1.37/ 1.84    1.17/ 1.37
+  step  1000      1.70/ 2.29    1.65/ 2.25    1.61/ 2.18    1.56/ 2.08    1.48/ 1.91
+  step  2000      1.53/ 1.78    1.53/ 1.76    1.53/ 1.75    1.50/ 1.72    1.46/ 1.64
+  relative error at 4x, per parameter group, last step:
+       all: r4=1.33  r8=1.31  r16=1.30  r32=1.26  r64=1.18
+       qkv: r4=1.25  r8=1.25  r16=1.24  r32=1.22  r64=1.15
+      proj: r4=1.36  r8=1.36  r16=1.36  r32=1.33  r64=1.21
+        fc: r4=1.43  r8=1.44  r16=1.43  r32=1.38  r64=1.30
+       out: r4=1.34  r8=1.33  r16=1.32  r32=1.27  r64=1.18
+      head: r4=1.22  r8=0.98  r16=0.69  r32=0.00  r64=0.00
+     embed: r4=1.45  r8=1.42  r16=1.44  r32=1.41  r64=1.31
+     norms: r4=1.30  r8=1.29  r16=1.28  r32=1.23  r64=1.11
+
+Rank of the error signal G (r90 / r99 of full), mean over blocks
+  step     0
+         qkv: r90    6.7  r99   43.4  of 768
+        proj: r90   35.7  r99  139.5  of 256
+          fc: r90   67.5  r99  599.2  of 1024
+    gelu_out: r90   28.3  r99  106.1  of 1024
+         out: r90   29.2  r99  115.2  of 256
+       resid: r90   29.2  r99  115.2  of 256
+        head: r90   25.0  r99   47.0  of 65
+  step   250
+         qkv: r90   66.8  r99  251.5  of 768
+        proj: r90   20.3  r99   78.3  of 256
+          fc: r90   99.1  r99  455.2  of 1024
+    gelu_out: r90   17.2  r99   55.3  of 1024
+         out: r90   23.3  r99   88.8  of 256
+       resid: r90   23.3  r99   88.8  of 256
+        head: r90   25.7  r99   47.0  of 65
+  step  1000
+         qkv: r90  118.2  r99  345.2  of 768
+        proj: r90   75.6  r99  184.7  of 256
+          fc: r90  356.0  r99  746.9  of 1024
+    gelu_out: r90   33.3  r99  118.9  of 1024
+         out: r90   71.8  r99  180.6  of 256
+       resid: r90   71.8  r99  180.6  of 256
+        head: r90   25.0  r99   46.3  of 65
+  step  2000
+         qkv: r90  138.7  r99  369.1  of 768
+        proj: r90   97.9  r99  203.2  of 256
+          fc: r90  415.7  r99  780.4  of 1024
+    gelu_out: r90   43.7  r99  140.0  of 1024
+         out: r90   93.6  r99  193.1  of 256
+       resid: r90   93.6  r99  193.1  of 256
+        head: r90   25.0  r99   46.0  of 65

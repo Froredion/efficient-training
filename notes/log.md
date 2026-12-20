@@ -1,3 +1,24 @@
 # Lab notebook
 
 Newest first. Each entry: what we ran, what it showed, what it means, what next.
+
+## 2026-12-20 — 002/003: how much of the backward pass is waste?
+
+**Setup.** Baseline small GPT (4.8M params, char-level TinyShakespeare, AdamW + cosine, batch 32×256), 3 seeds, probed at checkpoints up to step 2000. Every approximation is scored as *noise inflation* against the minibatch noise SGD already has: sqrt(1 + (err/eps_batch)²), where 1.00 means free. Prior art: `notes/backward-prior-art.md`.
+
+**002: weight gradients from a subset of tokens** (`harness/probe_backward.py`, `runs/002/RESULTS.txt`)
+- Backward is 79% of step time on MPS (47 ms forward, 183 ms backward).
+- The learning signal concentrates as training goes on. Half of sum ||g_t||·||x_t|| sits in ~45% of tokens at step 0 and ~25% by step 500.
+- Late in training (step 2000), keeping the top 50% of tokens for dW costs 1.10–1.22 inflation, and the top 25% costs 1.24–1.35. Importance sampling (unbiased) is worse than top-k late, and uniform sampling is worst.
+- "dW is rank 1–4" was an artifact. By step 2000 the single-batch noise is as large as the gradient itself, so any truncation passes.
+- **Ceiling.** dW is ~1/3 of step FLOPs, so halving it saves ≤1/6 of a step. That is ≤1.2x end to end before the extra noise is paid for.
+
+**003: whole backward in low rank** (`harness/lowrank.py`, `harness/probe_lowrank.py`, `runs/003/RESULTS.txt`)
+- The error signal G is **not** low rank, and its rank **grows** with training. On the residual-stream gradient, r90 goes from 29 to 94 of 256 by step 2000. At MLP pre-GELU it goes from 68 to 416 of 1024.
+- GELU's derivative multiplies rank. Post-GELU r99 is 140, pre-GELU r99 is 780 of 1024. That is the known failure mode, confirmed.
+- End to end (all Linear backward via rank-r projection, errors compounding through the net), even the *oracle* (exact SVD) at r=64 gives relative gradient error 1.13 and inflation 1.60 at 4x batch. At smaller r it is worse. A bigger batch makes it worse, since there is less noise to hide in.
+- **Verdict: dead at this scale.** Compressing the error signal destroys the gradient.
+
+**What it means.** A backward-only approach is capped at around 1.2x here: top-k token dW late in training. That is incremental. The waste that exists is real but small relative to the 2–3x bar.
+
+**Caveats.** A 4.8M-param char model with a small batch. Width, vocab and data could change the ranks. The trend (rank grows with training) argues against rescue at scale, but it is unverified.
