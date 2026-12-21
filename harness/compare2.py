@@ -37,6 +37,11 @@ def flops_to_reach(curve, loss):
                 return f0
             t = (math.log(l0) - math.log(loss)) / (math.log(l0) - math.log(l1))
             return math.exp(math.log(f0) + t * (math.log(f1) - math.log(f0)))
+    # beyond the curve: extrapolate the power law through the last two points (flagged by caller)
+    (f0, l0), (f1, l1) = pts[-2], pts[-1]
+    if loss < l1 and l1 < l0:
+        slope = (math.log(l1) - math.log(l0)) / (math.log(f1) - math.log(f0))
+        return math.exp(math.log(f1) + (math.log(loss) - math.log(l1)) / slope)
     return None
 
 
@@ -65,8 +70,10 @@ def main():
         fb = flops_to_reach(curve, s["final_val_loss"])
         sp = fb / s["flops"] if fb else None
         speed[name] = sp
-        sps = f"{sp:8.2f}x" if sp else "     n/a"
+        extrap = fb is not None and s["final_val_loss"] < min(l for _, l in curve)
+        sps = (f"{sp:7.2f}x" + ("*" if extrap else " ")) if sp else "     n/a "
         print(f"{name:<24}{s['final_val_loss']:>11.4f}{s['flops']:>11.2e}{sps:>9}{s['tokens']:>12,}{s['seconds']:>9.0f}")
+    print("* = beyond the baseline curve, extrapolated (power law through its last two points)")
     pairs = [n for n in runs if "+" in n]
     if pairs:
         print("\ninteraction (log S_AB - log S_A - log S_B; 0 = multiply, <0 = overlap)")

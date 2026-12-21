@@ -16,7 +16,7 @@ Levers (each off by default):
 
     .venv/bin/python harness/train2.py --name base
 """
-import argparse, copy, json, math, time
+import argparse, copy, json, math, os, time
 from pathlib import Path
 
 import numpy as np
@@ -25,7 +25,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 ROOT = Path(__file__).resolve().parent.parent
-DATA = Path("/Volumes/KINGSTON/caches/finewebedu10B-gpt2")
+DATA = Path(os.environ.get("FINEWEB_DIR", "/Volumes/KINGSTON/caches/finewebedu10B-gpt2"))
 VOCAB = 50304  # GPT-2 vocab padded to a multiple of 64
 
 
@@ -138,6 +138,24 @@ def grow(small, layers):
     return big
 
 
+# ---------------------------------------------------------------- lever helpers
+def seq_len(step, seq, warm_steps):
+    """Sequence-length warmup: doubling stages 64, 128, ... below `seq`, equal steps each."""
+    if step >= warm_steps:
+        return seq
+    n = int(math.log2(seq // 64))
+    return 64 * 2 ** (n * step // warm_steps)
+
+
+def tst_loss(logits, x, group):
+    """Token superposition: position i saw group i; predict every token of group i+1 (uniform multi-hot CE).
+    logits: (B, T, V) over T groups; x: (B, T*group) raw tokens."""
+    B, T, _ = logits.shape
+    nxt = x.view(B, T, group)[:, 1:, :]
+    logp = F.log_softmax(logits[:, :-1], -1)
+    return -logp.gather(-1, nxt).mean()
+
+
 # ---------------------------------------------------------------- optimizers
 def newton_schulz(G, steps=5):
     a, b, c = 3.4445, -4.7750, 2.0315
@@ -223,7 +241,8 @@ def main():
     device = "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu"
     torch.manual_seed(args.seed)
     train = Loader("train", args.seed)
-    val_batches = [Loader("val", 1234).batch(args.batch, args.seq, device) for _ in range(args.eval_batches)]
+    val_loader = Loader("val", 1234)  # one loader: distinct, fixed eval batches
+    val_batches = [val_loader.batch(args.batch, args.seq, device) for _ in range(args.eval_batches)]
     autocast = torch.autocast(device, dtype=torch.bfloat16)
     heads = max(1, args.d // 64)
 
@@ -237,13 +256,6 @@ def main():
     seqwarm_steps = int(args.steps * args.seqwarm) if args.seqwarm else 0
     positions = args.batch * args.seq  # positions per step, held constant by every lever
     ema = None
-
-    def seq_len(step):
-        if step >= seqwarm_steps:
-            return args.seq
-        # doubling stages 64, 128, ... below --seq, equal steps each (few shapes, so no recompiles)
-        n = int(math.log2(args.seq // 64))
-        return 64 * 2 ** (n * step // seqwarm_steps)
 
     @torch.no_grad()
     def evaluate():
@@ -295,19 +307,13 @@ def main():
                 g["lr"] = g["base_lr"] * m
 
         group = tst_s if step < tst_steps else 1
-        T = seq_len(step)
+        T = seq_len(step, args.seq, seqwarm_steps)
         B = positions // T
         x, y = train.batch(B, T * group, device)
         fwd = compiled if args.compile else model
         with autocast:
             logits = fwd(x, group).float()
-        if group > 1:
-            # position i sees group i and predicts every token of group i+1
-            nxt = x.view(B, T, group)[:, 1:, :]   # tokens of group i+1
-            logp = F.log_softmax(logits[:, :-1], -1)
-            loss = -logp.gather(-1, nxt).mean()
-        else:
-            loss = F.cross_entropy(logits.flatten(0, 1), y.flatten())
+        loss = tst_loss(logits, x, group) if group > 1 else F.cross_entropy(logits.flatten(0, 1), y.flatten())
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         for o in opts:
