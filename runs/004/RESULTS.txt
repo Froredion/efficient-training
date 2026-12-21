@@ -1,0 +1,10 @@
+baseline curve from ONE run's evals (pre-decay points: speedups inflated)
+
+run                      final loss      FLOPs  speedup      tokens  seconds
+base                         5.4492   6.10e+14    1.00x   6,144,000      442
+grow                         5.4773   5.93e+14    0.99x   6,144,000      372
+merge                        5.4580   6.10e+14    0.99x   6,144,000      401
+muon                         5.3169   6.10e+14      n/a   6,144,000      444
+ngram                        5.4373   6.10e+14      n/a   6,144,000      321
+seqwarm                      5.4523   6.07e+14    1.00x   6,144,000      392
+tst                          5.5564   6.10e+14    0.90x  10,752,000      402
