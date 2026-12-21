@@ -22,3 +22,13 @@ Newest first. Each entry: what we ran, what it showed, what it means, what next.
 **What it means.** A backward-only approach is capped at around 1.2x here: top-k token dW late in training. That is incremental. The waste that exists is real but small relative to the 2–3x bar.
 
 **Caveats.** A 4.8M-param char model with a small batch. Width, vocab and data could change the ranks. The trend (rank grows with training) argues against rescue at scale, but it is unverified.
+
+## 2026-12-21 — compounding study: harness built, levers sanity-checked (004)
+
+**Novelty.** `notes/novelty/compounding-*.md`. The study is unclaimed: no one has measured a complete 2×2 for any pair of the six levers in decoder pretraining. The general question has been measured only for architecture components (Gundlach et al.: combined 7.9x vs 21.7x predicted).
+
+**Harness.** `harness/train2.py`: a modern small GPT (RoPE, RMSNorm, QK-norm, ReLU², zero-init projections) on FineWeb-Edu (GPT-2 tokens; data on the external SSD). FLOPs are counted per phase. Levers are flags: `--muon`, `--grow F`, `--tst S,R`, `--seqwarm F` (doubling stages), `--ngram`, `--merge BETA`. `harness/compare2.py` gives speedup = baseline FLOPs at equal loss / run FLOPs, plus pair interaction log S_AB − log S_A − log S_B.
+
+**Mac limits.** 7–14k tok/s at 3–25M non-embedding params. The 50k-vocab logits at 8192 positions/step swap the 16 GB machine, so Mac runs use 4096 positions/step. Short-sequence stages cost a one-off recompile per shape on MPS.
+
+**004 sanity** (d=256, 4 layers, 6M tokens, 1 seed, untuned): final loss base 5.449, muon 5.317, ngram 5.437, seqwarm 5.452, merge (EMA 0.995, no decay) 5.458, grow 5.477, tst 5.556. Every lever runs and none is broken. Only Muon shows a clear gain at this budget. The model is barely past unigram/bigram statistics (loss 5.45), too early for the other levers. Real measurement needs ≥100M-token runs, which means hours each on the Mac, so it moves to a rented GPU.

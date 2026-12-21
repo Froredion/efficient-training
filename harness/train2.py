@@ -1,0 +1,332 @@
+"""Compounding-study harness: a modern small GPT on FineWeb-Edu with six efficiency levers as flags.
+
+Every run logs validation loss against cumulative training FLOPs, counted per
+phase (a lever may change FLOPs per step), so speedups are compute ratios at
+equal loss.
+
+Levers (each off by default):
+  --muon               Muon on hidden 2-D matrices, AdamW elsewhere
+  --grow F             train a half-depth model for the first F of steps, then stack it to full depth
+  --tst S,R            token superposition: first R of steps feed S-token groups (mean of embeddings)
+                       and predict the next group (uniform multi-hot CE)
+  --seqwarm F          sequence length doubles in stages from 64 to --seq over the first F of steps,
+                       positions per step held constant
+  --ngram              hashed bigram embedding table added to every layer's input
+  --merge BETA         no LR decay; evaluate an EMA of the weights instead (baseline decays to 0)
+
+    .venv/bin/python harness/train2.py --name base
+"""
+import argparse, copy, json, math, time
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+ROOT = Path(__file__).resolve().parent.parent
+DATA = Path("/Volumes/KINGSTON/caches/finewebedu10B-gpt2")
+VOCAB = 50304  # GPT-2 vocab padded to a multiple of 64
+
+
+# ---------------------------------------------------------------- data
+def load_shard(path):
+    header = np.fromfile(path, dtype=np.int32, count=256)
+    assert header[0] == 20240520, f"bad shard {path}"
+    return np.memmap(path, dtype=np.uint16, mode="r", offset=1024, shape=(int(header[2]),))
+
+
+class Loader:
+    def __init__(self, split, seed):
+        self.shards = [load_shard(p) for p in sorted(DATA.glob(f"finewebedu_{split}_*.bin"))]
+        assert self.shards, f"no {split} shards in {DATA}"
+        self.rng = np.random.default_rng(seed)
+
+    def batch(self, B, T, device):
+        """B random windows of T+1 tokens -> (x, y) of shape (B, T)."""
+        shard = self.shards[self.rng.integers(len(self.shards))]
+        ix = self.rng.integers(0, len(shard) - T - 1, size=B)
+        w = torch.from_numpy(np.stack([shard[i:i + T + 1].astype(np.int64) for i in ix])).to(device)
+        return w[:, :-1], w[:, 1:]
+
+
+# ---------------------------------------------------------------- model
+def rope(x, cos, sin):
+    x1, x2 = x[..., ::2], x[..., 1::2]
+    return torch.stack((x1 * cos - x2 * sin, x1 * sin + x2 * cos), dim=-1).flatten(-2)
+
+
+class Block(nn.Module):
+    def __init__(self, d, heads):
+        super().__init__()
+        self.heads = heads
+        self.qkv = nn.Linear(d, 3 * d, bias=False)
+        self.proj = nn.Linear(d, d, bias=False)
+        self.fc = nn.Linear(d, 4 * d, bias=False)
+        self.out = nn.Linear(4 * d, d, bias=False)
+        nn.init.zeros_(self.proj.weight)
+        nn.init.zeros_(self.out.weight)
+
+    def forward(self, x, cos, sin):
+        B, T, C = x.shape
+        q, k, v = self.qkv(F.rms_norm(x, (C,))).split(C, dim=2)
+        q, k, v = (t.view(B, T, self.heads, C // self.heads).transpose(1, 2) for t in (q, k, v))
+        q, k = F.rms_norm(q, (q.size(-1),)), F.rms_norm(k, (k.size(-1),))
+        q, k = rope(q, cos, sin), rope(k, cos, sin)
+        y = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+        x = x + self.proj(y.transpose(1, 2).reshape(B, T, C))
+        return x + self.out(F.relu(self.fc(F.rms_norm(x, (C,)))).square())
+
+
+class GPT(nn.Module):
+    def __init__(self, d, layers, heads, ngram=False):
+        super().__init__()
+        self.d, self.heads = d, heads
+        self.tok = nn.Embedding(VOCAB, d)
+        self.blocks = nn.ModuleList(Block(d, heads) for _ in range(layers))
+        self.head = nn.Linear(d, VOCAB, bias=False)
+        nn.init.normal_(self.tok.weight, std=0.02)
+        nn.init.normal_(self.head.weight, std=0.02)
+        for b in self.blocks:
+            nn.init.normal_(b.qkv.weight, std=d ** -0.5)
+            nn.init.normal_(b.fc.weight, std=d ** -0.5)
+        self.ngram = None
+        if ngram:  # modded-nanogpt record #62 style bigram hash, zero init, per-layer gates
+            self.ngram = nn.Embedding(VOCAB, d)
+            nn.init.zeros_(self.ngram.weight)
+            self.ngram_gate = nn.Parameter(torch.full((layers,), 0.1))
+
+    def rope_cache(self, T, device):
+        hd = self.d // self.heads
+        inv = 1.0 / (10000 ** (torch.arange(0, hd, 2, device=device).float() / hd))
+        f = torch.outer(torch.arange(T, device=device).float(), inv)
+        return f.cos(), f.sin()
+
+    def forward(self, idx, group=1):
+        """idx: (B, T*group). With group>1 each position is the mean embedding of `group` tokens."""
+        B = idx.size(0)
+        x = self.tok(idx)
+        if group > 1:
+            x = x.view(B, -1, group, self.d).mean(2)
+        T = x.size(1)
+        cos, sin = self.rope_cache(T, idx.device)
+        bigram = None
+        if self.ngram is not None and group == 1:
+            prev = F.pad(idx[:, :-1], (1, 0))
+            bigram = self.ngram((prev * 36313 ^ idx * 27191) % VOCAB)
+        for i, b in enumerate(self.blocks):
+            if bigram is not None:
+                x = x + self.ngram_gate[i] * bigram
+            x = b(x, cos, sin)
+        return self.head(F.rms_norm(x, (self.d,)))
+
+    def flops_per_position(self, T):
+        """Training FLOPs (fwd+bwd) per position: 6 * matmul params + attention (Kaplan-style)."""
+        n = sum(p.numel() for name, p in self.named_parameters()
+                if p.dim() == 2 and not name.startswith(("tok", "ngram")))
+        return 6 * n + 12 * len(self.blocks) * self.d * T
+
+
+def grow(small, layers):
+    """G_stack-style depth growth: repeat the small model's blocks to reach `layers`."""
+    big = copy.deepcopy(small)
+    k = len(small.blocks)
+    big.blocks = nn.ModuleList(copy.deepcopy(small.blocks[i % k]) for i in range(layers))
+    if small.ngram is not None:
+        g = small.ngram_gate.data
+        big.ngram_gate = nn.Parameter(torch.stack([g[i % k] for i in range(layers)]))
+    return big
+
+
+# ---------------------------------------------------------------- optimizers
+def newton_schulz(G, steps=5):
+    a, b, c = 3.4445, -4.7750, 2.0315
+    X = G.bfloat16() / (G.norm() + 1e-7)
+    tr = X.size(0) > X.size(1)
+    if tr:
+        X = X.T
+    for _ in range(steps):
+        A = X @ X.T
+        X = a * X + (b * A + c * A @ A) @ X
+    return (X.T if tr else X).to(G.dtype)
+
+
+class Muon(torch.optim.Optimizer):
+    def __init__(self, params, lr=0.02, momentum=0.95, wd=0.0):
+        super().__init__(params, dict(lr=lr, momentum=momentum, wd=wd))
+
+    @torch.no_grad()
+    def step(self):
+        for g in self.param_groups:
+            for p in g["params"]:
+                if p.grad is None:
+                    continue
+                buf = self.state[p].setdefault("buf", torch.zeros_like(p))
+                buf.mul_(g["momentum"]).add_(p.grad)
+                upd = newton_schulz(p.grad.add(buf, alpha=g["momentum"]))
+                p.mul_(1 - g["lr"] * g["wd"])
+                p.add_(upd, alpha=-g["lr"] * max(1.0, p.size(0) / p.size(1)) ** 0.5)
+
+
+def build_optimizers(model, args):
+    hidden = [p for n, p in model.named_parameters() if p.dim() == 2 and n.startswith("blocks.")]
+    embed = [model.tok.weight] + ([model.ngram.weight] if model.ngram is not None else [])
+    other = [p for n, p in model.named_parameters()
+             if not (p.dim() == 2 and n.startswith("blocks.")) and not n.startswith(("tok", "ngram"))]
+    adam = lambda groups: torch.optim.AdamW(groups, betas=(0.9, 0.95), eps=1e-10)
+    if args.muon:
+        return [Muon(hidden, lr=args.muon_lr),
+                adam([{"params": embed, "lr": args.embed_lr, "weight_decay": 0.0},
+                      {"params": other, "lr": args.lr, "weight_decay": 0.0}])]
+    return [adam([{"params": hidden, "lr": args.lr, "weight_decay": args.wd},
+                  {"params": embed, "lr": args.embed_lr, "weight_decay": 0.0},
+                  {"params": other, "lr": args.lr, "weight_decay": 0.0}])]
+
+
+def lr_mult(step, args):
+    if step < args.warmup:
+        return (step + 1) / args.warmup
+    if args.merge is not None:
+        return 1.0  # merging replaces the decay
+    decay_start = int(args.steps * (1 - args.decay_frac))
+    return 1.0 if step < decay_start else max(0.0, 1 - (step - decay_start) / max(1, args.steps - decay_start))
+
+
+# ---------------------------------------------------------------- main
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--name", required=True)
+    p.add_argument("--out", default=str(ROOT / "runs/compound"))
+    p.add_argument("--d", type=int, default=256)
+    p.add_argument("--layers", type=int, default=4)
+    p.add_argument("--seq", type=int, default=512)
+    p.add_argument("--batch", type=int, default=16)
+    p.add_argument("--steps", type=int, default=2000)
+    p.add_argument("--lr", type=float, default=3e-3)
+    p.add_argument("--embed-lr", type=float, default=1e-2)
+    p.add_argument("--muon-lr", type=float, default=0.02)
+    p.add_argument("--wd", type=float, default=0.1)
+    p.add_argument("--warmup", type=int, default=100)
+    p.add_argument("--decay-frac", type=float, default=0.2)
+    p.add_argument("--muon", action="store_true")
+    p.add_argument("--grow", type=float, default=None)
+    p.add_argument("--tst", default=None, help="S,R")
+    p.add_argument("--seqwarm", type=float, default=None)
+    p.add_argument("--ngram", action="store_true")
+    p.add_argument("--merge", type=float, default=None, help="EMA beta")
+    p.add_argument("--eval-every", type=int, default=100)
+    p.add_argument("--eval-batches", type=int, default=20)
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--compile", action="store_true", help="torch.compile the model (CUDA)")
+    args = p.parse_args()
+
+    device = "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu"
+    torch.manual_seed(args.seed)
+    train = Loader("train", args.seed)
+    val_batches = [Loader("val", 1234).batch(args.batch, args.seq, device) for _ in range(args.eval_batches)]
+    autocast = torch.autocast(device, dtype=torch.bfloat16)
+    heads = max(1, args.d // 64)
+
+    grow_step = int(args.steps * args.grow) if args.grow else 0
+    model = GPT(args.d, args.layers // 2 if grow_step else args.layers, heads, args.ngram).to(device)
+    opts = build_optimizers(model, args)
+    tst_s, tst_steps = 1, 0
+    if args.tst:
+        s, r = args.tst.split(",")
+        tst_s, tst_steps = int(s), int(args.steps * float(r))
+    seqwarm_steps = int(args.steps * args.seqwarm) if args.seqwarm else 0
+    positions = args.batch * args.seq  # positions per step, held constant by every lever
+    ema = None
+
+    def seq_len(step):
+        if step >= seqwarm_steps:
+            return args.seq
+        # doubling stages 64, 128, ... below --seq, equal steps each (few shapes, so no recompiles)
+        n = int(math.log2(args.seq // 64))
+        return 64 * 2 ** (n * step // seqwarm_steps)
+
+    @torch.no_grad()
+    def evaluate():
+        m = model
+        if ema is not None:
+            m = copy.deepcopy(model)
+            for pm, pe in zip(m.parameters(), ema):
+                pm.copy_(pe)
+        m.eval()
+        losses = []
+        for x, y in val_batches:
+            with autocast:
+                losses.append(F.cross_entropy(m(x).float().flatten(0, 1), y.flatten()).item())
+        model.train()
+        return sum(losses) / len(losses)
+
+    out = Path(args.out); out.mkdir(parents=True, exist_ok=True)
+    log = open(out / f"{args.name}.jsonl", "w")
+    log.write(json.dumps({"type": "config", **vars(args), "device": device,
+                          "params": sum(p.numel() for p in model.parameters())}) + "\n")
+    flops = tokens = 0
+    t0, train_time = time.perf_counter(), 0.0
+    sync = (lambda: torch.mps.synchronize()) if device == "mps" else (
+        (lambda: torch.cuda.synchronize()) if device == "cuda" else (lambda: None))
+
+    for step in range(args.steps + 1):
+        if step == grow_step and grow_step:
+            model = grow(model, args.layers)
+            opts = build_optimizers(model, args)
+            if ema is not None:
+                ema = [p.detach().clone() for p in model.parameters()]
+            compiled = torch.compile(model) if args.compile else None
+        if step == 0:
+            compiled = torch.compile(model) if args.compile else None
+        if step % args.eval_every == 0 or step == args.steps:
+            sync(); train_time += time.perf_counter() - t0
+            vl = evaluate()
+            rec = {"type": "eval", "step": step, "val_loss": round(vl, 4), "flops": flops,
+                   "tokens": tokens, "seconds": round(train_time, 1), "layers": len(model.blocks)}
+            log.write(json.dumps(rec) + "\n"); log.flush()
+            print(f"step {step:5d}  val {vl:.4f}  flops {flops:.3e}  {train_time:6.0f}s", flush=True)
+            t0 = time.perf_counter()
+        if step == args.steps:
+            break
+        m = lr_mult(step, args)
+        for o in opts:
+            for g in o.param_groups:
+                g.setdefault("base_lr", g["lr"])
+                g["lr"] = g["base_lr"] * m
+
+        group = tst_s if step < tst_steps else 1
+        T = seq_len(step)
+        B = positions // T
+        x, y = train.batch(B, T * group, device)
+        fwd = compiled if args.compile else model
+        with autocast:
+            logits = fwd(x, group).float()
+        if group > 1:
+            # position i sees group i and predicts every token of group i+1
+            nxt = x.view(B, T, group)[:, 1:, :]   # tokens of group i+1
+            logp = F.log_softmax(logits[:, :-1], -1)
+            loss = -logp.gather(-1, nxt).mean()
+        else:
+            loss = F.cross_entropy(logits.flatten(0, 1), y.flatten())
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        for o in opts:
+            o.step(); o.zero_grad(set_to_none=True)
+        if args.merge is not None:
+            with torch.no_grad():
+                if ema is None:
+                    ema = [p.detach().clone() for p in model.parameters()]
+                else:
+                    for pe, pm in zip(ema, model.parameters()):
+                        pe.lerp_(pm, 1 - args.merge)
+        flops += model.flops_per_position(T) * B * T
+        tokens += B * T * group
+
+    summary = {"type": "summary", "name": args.name, "final_val_loss": rec["val_loss"],
+               "flops": flops, "tokens": tokens, "seconds": rec["seconds"]}
+    log.write(json.dumps(summary) + "\n"); log.close()
+    print(json.dumps(summary))
+
+
+if __name__ == "__main__":
+    main()
