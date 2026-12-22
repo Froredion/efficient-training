@@ -32,3 +32,25 @@ Newest first. Each entry: what we ran, what it showed, what it means, what next.
 **Mac limits.** 7–14k tok/s at 3–25M non-embedding params. The 50k-vocab logits at 8192 positions/step swap the 16 GB machine, so Mac runs use 4096 positions/step. Short-sequence stages cost a one-off recompile per shape on MPS.
 
 **004 sanity** (d=256, 4 layers, 6M tokens, 1 seed, untuned): final loss base 5.449, muon 5.317, ngram 5.437, seqwarm 5.452, merge (EMA 0.995, no decay) 5.458, grow 5.477, tst 5.556. Every lever runs and none is broken. Only Muon shows a clear gain at this budget. The model is barely past unigram/bigram statistics (loss 5.45), too early for the other levers. Real measurement needs ≥100M-token runs, which means hours each on the Mac, so it moves to a rented GPU.
+
+## 2026-12-22 — 005/006: levers alone and combined on the Mac (50M tokens)
+
+**Setup.** d=256, 4 layers, seq 256, 4096 positions/step, 50M tokens. One seed, untuned. Baseline curve from 3 fully decayed runs (12M/25M/50M tokens). Speedup = baseline FLOPs at equal loss / run FLOPs. Results beyond 50M are extrapolated (*). Table: `runs/005/RESULTS.txt`.
+
+| run | final loss | speedup |
+|---|---|---|
+| baseline 50M | 4.797 | 1.00x |
+| muon | 4.693 | 1.47x* |
+| ngram | 4.777 | 1.08x* |
+| seqwarm / tst / grow | 4.797 / 4.793 / 4.803 | ~1.01x |
+| merge (EMA, no decay) | 4.810 | 0.95x |
+| muon+ngram | 4.672 | 1.58x* (product 1.58x, interaction +0.003) |
+| tst+grow | 4.793 | 1.04x* (product 1.02x) |
+| all six | 4.637 | **1.86x*** (product 1.54x, interaction **+0.19**) |
+
+**What it shows.**
+- Muon and n-gram multiply exactly.
+- All six together beat the product of their individual gains (1.86x vs 1.54x). Levers that do nothing alone (seqwarm, tst, grow, merge) add ~1.2x on top of muon+ngram. That is super-multiplicative, the opposite of the overlap hypothesis. One seed, so tentative: seed noise in final loss is not yet measured, and the all-six vs muon+ngram gap is 0.035.
+- tst, grow and seqwarm show nothing alone.
+
+**Confound found: the output head dominates this model.** With a 50k vocab and d=256, the head is 12.9M of 16M matmul params, so 80% of FLOPs. Levers that save block compute (grow halves the blocks for 25% of the run, so only 3% FLOPs saved; seqwarm saves attention only) cannot show much when the blocks are 20% of the cost. Published gains come from models where blocks dominate. At d=768/12 layers (GPT-2 small) the head is 31%. **The GPU stage must use block-dominated models (≥d=768) and measure seed noise first.**

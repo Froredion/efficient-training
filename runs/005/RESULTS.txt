@@ -1,0 +1,21 @@
+baseline curve from 3 decayed runs
+
+run                      final loss      FLOPs  speedup      tokens  seconds
+base-12M                     5.2364   1.24e+15   1.00x   12,492,800      458
+base-25M                     4.9914   2.48e+15   1.00x   24,985,600      899
+base-50M                     4.7970   4.96e+15   1.00x   49,971,200     2043
+grow                         4.8031   4.82e+15   1.01x   49,971,200     2258
+merge                        4.8102   4.96e+15   0.95x   49,971,200     1822
+muon+ngram                   4.6722   4.96e+15   1.58x*  49,971,200     2377
+muon+tst+grow+seqwarm+ngram+merge     4.6369   4.81e+15   1.86x*  87,449,600     1941
+muon                         4.6925   4.96e+15   1.47x*  49,971,200     2542
+ngram                        4.7771   4.96e+15   1.08x*  49,971,200     2153
+seqwarm                      4.7968   4.94e+15   1.01x*  49,971,200     1830
+tst+grow                     4.7931   4.82e+15   1.04x*  87,449,600     2277
+tst                          4.7933   4.96e+15   1.01x*  87,449,600     1854
+* = beyond the baseline curve, extrapolated (power law through its last two points)
+
+interaction (log S_AB - log S_A - log S_B; 0 = multiply, <0 = overlap)
+  muon+ngram             product  1.58x  actual  1.58x  interaction +0.003
+  muon+tst+grow+seqwarm+ngram+merge product  1.54x  actual  1.86x  interaction +0.189
+  tst+grow               product  1.02x  actual  1.04x  interaction +0.023
