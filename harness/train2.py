@@ -25,7 +25,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 ROOT = Path(__file__).resolve().parent.parent
-DATA = Path(os.environ.get("FINEWEB_DIR", "/Volumes/KINGSTON/caches/finewebedu10B-gpt2"))
+DATA = Path(os.environ.get("FINEWEB_DIR", ROOT / "data/finewebedu10B-gpt2"))
 VOCAB = 50304  # GPT-2 vocab padded to a multiple of 64
 
 

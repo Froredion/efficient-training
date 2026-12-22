@@ -1,41 +1,119 @@
 # efficient-training
 
-Research into making neural-network training much more efficient: reaching the same model quality with far less compute, time or data.
+Research into making neural-network training much more efficient: reaching the same model quality with far less compute.
 
-## The question
+**Status: pilot study, December 2026.** Everything here ran on one 16 GB Apple Silicon laptop. Results are small-scale, mostly single-seed, and labelled as such. A GPU stage with larger models and seed replication is planned.
 
-**For a fixed target quality, what is the least compute needed to reach it, and which levers shrink that number the most?**
+## Findings in brief
 
-All results are reported as *compute-to-target*: the steps, tokens, wall-clock seconds and estimated FLOPs a run takes to reach a target validation loss. Final loss alone hides speedups, and speedups that cost final quality are suspect, so we report both.
+1. **Do training-efficiency gains compound? First evidence says yes, possibly better than multiplicatively.** Six pretraining levers were tested alone and combined on a small GPT (FineWeb-Edu, 50M tokens): Muon, model growth, token superposition, sequence-length warmup, hashed bigram tables and weight averaging in place of LR decay. Muon and bigram tables multiply almost exactly (1.47x × 1.08x = 1.58x predicted, 1.58x measured). All six together reach **1.86x against a predicted 1.54x**. That is single-seed and needs replication. No published study measures how these levers interact; see [the novelty checks](notes/novelty/).
+2. **Compressing the backward pass doesn't work at this scale.** We measured how much of the backward pass is waste ([details](#2-where-is-the-waste-in-the-backward-pass)). Computing weight gradients from the most informative half of tokens is nearly free late in training, but that caps the end-to-end gain at about 1.2x. A low-rank backward fails outright, because the backpropagated error signal is not low rank and its rank *grows* during training.
+3. **No single lever reaches 10x at small scale; compounding is the only route.** A survey of six directions ([map](notes/directions/README.md)) puts every individual lever at a ceiling of about 1.2–3x against a tuned baseline. Historically, large efficiency gains came from a few scale-dependent shifts plus many modest gains stacking. That makes "do gains multiply or overlap?" the central question.
 
-## How the repo works
+## 1. Do efficiency gains compound?
 
-| Path | What it is |
+**Setup.** A modern small GPT (RoPE, RMSNorm, QK-norm, ReLU²; d=256, 4 layers, GPT-2 tokenizer) trained on FineWeb-Edu for 50M tokens with 4096 positions per step. Each lever is a flag in [`harness/train2.py`](harness/train2.py). **Speedup** = the FLOPs the baseline needs to reach a run's final validation loss, divided by the FLOPs the run used. The baseline curve comes from three runs (12M/25M/50M tokens), each with its LR fully decayed. Speedups past the 50M-token baseline are extrapolated along its power law. **Interaction** of a combination = log S_combined − Σ log S_individual: 0 means the gains multiply, below 0 means they overlap.
+
+| Run | Final val loss | Speedup |
+|---|---|---|
+| Baseline (50M tokens) | 4.797 | 1.00x |
+| Muon | 4.693 | **1.47x** |
+| Hashed bigram table | 4.777 | 1.08x |
+| Sequence-length warmup | 4.797 | 1.01x |
+| Token superposition (s=4, first 25%) | 4.793 | 1.01x |
+| Model growth (half depth for first 25%) | 4.803 | 1.01x |
+| Weight EMA instead of LR decay | 4.810 | 0.95x |
+| Muon + bigram | 4.672 | **1.58x** (product 1.58x; interaction +0.003) |
+| Token superposition + growth | 4.793 | 1.04x (product 1.02x; interaction +0.02) |
+| **All six** | **4.637** | **1.86x** (product 1.54x; interaction **+0.19**) |
+
+Full table: [`runs/005/RESULTS.txt`](runs/005/RESULTS.txt). Lab notes: [`notes/log.md`](notes/log.md).
+
+**Read these with care:**
+- **One seed, no per-lever tuning.** Seed-to-seed noise in final loss has not been measured yet. The all-six vs Muon+bigram gap is 0.035 nats.
+- **The output head dominates this model.** With a 50k vocabulary and width 256, the output projection holds 80% of the matmul FLOPs. Levers that save compute inside the transformer blocks (growth, sequence-length warmup, token superposition) can show little here. At GPT-2-small size the head's share falls to 31%. The four levers that did nothing alone are therefore untested at a fair size. That they still add ~1.2x on top of Muon+bigram is the most interesting signal in this pilot.
+- **Short runs:** about 2 tokens per parameter. Several levers act on early training, so their gains may change at realistic training lengths.
+
+## 2. Where is the waste in the backward pass?
+
+The backward pass is 79% of step time on this machine and about 2/3 of FLOPs in theory. Two probes trained a small character-level GPT (4.8M params, 3 seeds), checkpointed it along the way, and scored each approximation by **noise inflation**: how much it adds to the minibatch-gradient noise SGD already tolerates. 1.00 means free.
+
+- **Token-subsampled weight gradients** ([`probe_backward.py`](harness/probe_backward.py), [`runs/002`](runs/002/RESULTS.txt)):
+  - The learning signal concentrates over training: half of Σ‖g_t‖·‖x_t‖ sits in ~45% of tokens at step 0 and ~25% by step 500.
+  - Late in training, computing dW from the top 50% of tokens costs only 1.10–1.22x inflation.
+  - dW is only a third of the step, so this caps the gain at ≈1.2x end to end.
+- **Low-rank backward** ([`lowrank.py`](harness/lowrank.py), [`probe_lowrank.py`](harness/probe_lowrank.py), [`runs/003`](runs/003/RESULTS.txt)): every linear layer's backward was run through a rank-r projection of its error signal, so errors compound through attention, GELU and LayerNorm.
+  - The error signal's rank grows with training. On the residual stream, the rank holding 90% of the energy goes from 29 to 94 of 256. Inside the MLP (before GELU) it goes from 68 to 416 of 1024.
+  - The GELU derivative multiplies rank about 5x.
+  - Even an exact-SVD oracle at rank 64 gives a gradient error larger than the gradient itself (relative error 1.13).
+  - A bigger batch makes it worse, because there is less noise to hide in.
+
+Prior art for both ideas: [`notes/backward-prior-art.md`](notes/backward-prior-art.md).
+
+## 3. Map of efficiency directions
+
+[`notes/directions/`](notes/directions/README.md) holds six literature surveys with a link for every claim: algorithmic progress, optimization, architecture, data, alternatives to backprop, and the hardware-utilization gap. Each gives a realistic ceiling against a tuned modern baseline:
+
+| Family | Realistic ceiling at small scale |
 |---|---|
-| `harness/train.py` | A small GPT (about 4.8M parameters, character-level TinyShakespeare) that runs on this Mac's GPU (MPS). Each lever under test is a flag. Every run writes a JSONL log of evals with step, tokens, seconds and FLOPs. |
-| `harness/compare.py` | Reads run logs and prints a compute-to-target table with speedup against `baseline`. |
-| `experiments/NNN-*.sh` | One script per experiment. An experiment is a set of runs that differ in one lever. |
-| `notes/levers.md` | Map of known efficiency levers, what is claimed for each, and what we've tested. |
-| `notes/log.md` | Lab notebook: what each experiment found and what it means. |
-| `runs/` | Run logs (gitignored except each experiment's `RESULTS.txt`). |
+| Kernels / utilization | 1.4–1.7x |
+| Precision below standard FP4 | 0–15% |
+| Backward-pass approximation (measured here) | ~1.2x |
+| Token-routed compute | 1.3–1.5x |
+| Optimizer | 1.5–2x |
+| Architecture | 1.5–3x (MoE; grows with scale) |
+| Data beyond FineWeb-Edu/DCLM | 1.3–3x |
+| Replacing backprop | <1x |
+
+Before any experiment was built, each candidate idea got a novelty check against the literature: [`notes/novelty/`](notes/novelty/).
+
+## Reproduce
 
 ```sh
 uv venv .venv && uv pip install --python .venv/bin/python torch numpy
-mkdir -p data/raw && curl -L https://raw.githubusercontent.com/karpathy/char-rnn/master/data/tinyshakespeare/input.txt -o data/raw/tinyshakespeare.txt
-./experiments/001-optimizer-schedule.sh
+sh scripts/fetch_data.sh 4                     # FineWeb-Edu, GPT-2 tokens: val + 4×100M train
+.venv/bin/python harness/test_levers.py        # lever correctness tests (CPU, seconds)
+./experiments/005-mac-long.sh                  # levers alone (~8 h on an M-series laptop)
+./experiments/006-mac-combos.sh                # combinations (~3 h)
+.venv/bin/python harness/compare2.py runs/005  # speedups and interactions
 ```
+
+The backward-pass probes use character-level TinyShakespeare:
+
+```sh
+mkdir -p data/raw && curl -L https://raw.githubusercontent.com/karpathy/char-rnn/master/data/tinyshakespeare/input.txt -o data/raw/tinyshakespeare.txt
+.venv/bin/python harness/probe_backward.py --out runs/002 && .venv/bin/python harness/summarize_probe.py runs/002/*.jsonl
+.venv/bin/python harness/probe_lowrank.py  --out runs/003 && .venv/bin/python harness/summarize_lowrank.py runs/003/*.jsonl
+```
+
+## Repo layout
+
+| Path | What it is |
+|---|---|
+| `harness/train2.py` | Compounding-study harness: small modern GPT on FineWeb-Edu, six levers as flags, FLOPs counted per phase |
+| `harness/compare2.py` | Compute-at-equal-loss speedups and pairwise interactions |
+| `harness/test_levers.py` | Correctness tests for each lever |
+| `harness/probe_*.py`, `harness/lowrank.py` | Backward-pass waste probes |
+| `harness/train.py`, `harness/compare.py` | Original char-level harness |
+| `experiments/NNN-*.sh` | One script per experiment |
+| `notes/log.md` | Lab notebook: what each experiment found and what it means |
+| `notes/directions/`, `notes/novelty/` | Literature surveys and novelty checks |
+| `reports/`, `research_notes/` | Earlier survey of efficient post-training |
+| `runs/*/RESULTS.txt` | Result tables (raw logs are not committed) |
 
 ## Method rules
 
-1. **Change one thing per comparison.** Everything else matches the baseline.
-2. **Same eval batches for every run** (fixed eval seed), so loss differences aren't sampling noise.
-3. **Seeds before claims.** A speedup under ~10% isn't believed until it holds across 3 seeds.
-4. **Tune the baseline too.** A new method against an untuned baseline is the most common fake win in this field. Each lever gets an LR sweep, and so does the baseline.
-5. **Small first, then check it scales.** Wins on a 5M-parameter model are hypotheses for larger ones. Levers that survive go up a size (more data, a BPE tokenizer, 50M+ params, a GPU box) before we believe them.
+1. **Report compute-to-target, not final loss alone.** Speedup = baseline compute at equal loss / method compute, with a baseline fully decayed at each budget.
+2. **Same eval batches for every run**, so loss differences aren't sampling noise.
+3. **Seeds before claims.** A speedup under ~10% isn't believed until it holds across 3 seeds. The compounding result above has not yet met this bar.
+4. **Tune the baseline too.** A new method against an untuned baseline is the most common fake win in this field.
+5. **Check novelty before building.** Search the literature first, and build only what's unclaimed.
 
-## Agenda
+## Next
 
-1. **Reproduce the known levers** at small scale (optimizer, LR schedule, precision, architecture tweaks) and measure each one's speedup honestly against a tuned baseline. See `notes/levers.md`.
-2. **Measure how they compound.** Published speedups are usually measured alone. Do they stack multiplicatively, or overlap?
-3. **Find where the remaining waste is.** Once the known levers are in, profile where compute still goes: tokens the model already predicts well, layers that barely change, steps that barely move the loss. Each is a candidate for a new lever.
-4. **Test new ideas** against the stacked best-known recipe, not against the naive baseline.
+A GPU stage:
+- block-dominated models (GPT-2-small size and up);
+- seed noise measured first;
+- per-lever LR tuning;
+- each lever alone, all pairs, and all six together;
+- the trend of each interaction with model size.
