@@ -54,3 +54,14 @@ Newest first. Each entry: what we ran, what it showed, what it means, what next.
 - tst, grow and seqwarm show nothing alone.
 
 **Confound found: the output head dominates this model.** With a 50k vocab and d=256, the head is 12.9M of 16M matmul params, so 80% of FLOPs. Levers that save block compute (grow halves the blocks for 25% of the run, so only 3% FLOPs saved; seqwarm saves attention only) cannot show much when the blocks are 20% of the cost. Published gains come from models where blocks dominate. At d=768/12 layers (GPT-2 small) the head is 31%. **The GPU stage must use block-dominated models (≥d=768) and measure seed noise first.**
+
+## 2026-12-24 — 007: fair rerun (8k vocab, d=384×6, 50M tokens, seeds)
+
+The output head is now 23% of FLOPs (was 80%). The baseline and all-six runs each have 3 seeds. Table: `runs/007/RESULTS.txt`.
+
+- **Seed noise:** baseline final loss sd 0.0086; all-six sd 0.0031. Single-lever differences below ~0.015 are noise.
+- **Alone:** muon 1.58x; grow 1.15x (borderline); seqwarm and ngram ~1.0x (noise); tst 0.91x and merge 0.85x (both worse).
+- **Muon + ngram:** 1.64x vs 1.60x expected (multiply).
+- **All six: 2.12x vs 1.47x expected (actual/expected 1.45).** The loss gap to the baseline is 0.178, about 20 baseline-sd. The super-multiplicative effect seen in 005/006 holds and grows under a fair model shape and seeds.
+- Two levers that hurt alone (tst, merge) sit inside a combination that beats its expectation. Next: leave-one-out ablations to find which levers carry the interaction.
+- **Caveat:** speedups above 1x are extrapolated beyond the 50M-token baseline. Experiment 008 adds a 100M-token baseline.
