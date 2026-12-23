@@ -12,20 +12,20 @@ Research into making neural-network training much more efficient: reaching the s
 
 ## 1. Do efficiency gains compound?
 
-**Setup.** A modern small GPT (RoPE, RMSNorm, QK-norm, ReLU²; d=256, 4 layers, GPT-2 tokenizer) trained on FineWeb-Edu for 50M tokens with 4096 positions per step. Each lever is a flag in [`harness/train2.py`](harness/train2.py). **Speedup** = the FLOPs the baseline needs to reach a run's final validation loss, divided by the FLOPs the run used. The baseline curve comes from three runs (12M/25M/50M tokens), each with its LR fully decayed. Speedups past the 50M-token baseline are extrapolated along its power law. **Expected** speedup of a combination = the individual speedups multiplied together, which is what you'd get if each lever removed a separate waste. For all six: 1.47 × 1.08 × 1.01 × 1.01 × 1.01 × 0.95 ≈ 1.54x (computed from the unrounded speedups). **Actual vs expected** = measured ÷ expected: about 1.0 means the gains multiply cleanly, below 1 means they overlap (they draw on the same slack), above 1 means they reinforce each other. (`compare2.py` also prints this as a log, the *interaction* = ln(actual/expected).)
+**Setup.** A modern small GPT (RoPE, RMSNorm, QK-norm, ReLU²; d=256, 4 layers, GPT-2 tokenizer) trained on FineWeb-Edu for 50M tokens with 4096 positions per step. Each lever is a flag in [`harness/train2.py`](harness/train2.py). **Speedup** = the FLOPs the baseline needs to reach a run's final validation loss, divided by the FLOPs the run used. The baseline curve comes from three runs (12M/25M/50M tokens), each with its LR fully decayed. Speedups past the 50M-token baseline are extrapolated along its power law. **Expected** speedup of a combination = the individual speedups multiplied together, which is what you'd get if each lever removed a separate waste. For all six: 1.47 × 1.08 × 1.01 × 1.01 × 1.01 × 0.95 ≈ 1.54x (computed from the unrounded speedups). A speedup equal to the expected one means the gains multiply cleanly; below it, they overlap (they draw on the same slack); above it, they reinforce each other.
 
-| Run | Final val loss | Speedup | Expected if gains multiply | Actual vs expected |
-|---|---|---|---|---|
-| Baseline (50M tokens) | 4.797 | 1.00x | | |
-| Muon | 4.693 | **1.47x** | | |
-| Hashed bigram table | 4.777 | 1.08x | | |
-| Sequence-length warmup | 4.797 | 1.01x | | |
-| Token superposition (s=4, first 25%) | 4.793 | 1.01x | | |
-| Model growth (half depth for first 25%) | 4.803 | 1.01x | | |
-| Weight EMA instead of LR decay | 4.810 | 0.95x | | |
-| Muon + bigram | 4.672 | **1.58x** | 1.58x | 1.00 (multiply cleanly) |
-| Token superposition + growth | 4.793 | 1.04x | 1.02x | 1.02 |
-| **All six** | **4.637** | **1.86x** | 1.54x | **1.21 (21% better than expected)** |
+| Run | Final val loss | Expected if gains multiply | Speedup |
+|---|---|---|---|
+| Baseline (50M tokens) | 4.797 | | 1.00x |
+| Muon | 4.693 | | **1.47x** |
+| Hashed bigram table | 4.777 | | 1.08x |
+| Sequence-length warmup | 4.797 | | 1.01x |
+| Token superposition (s=4, first 25%) | 4.793 | | 1.01x |
+| Model growth (half depth for first 25%) | 4.803 | | 1.01x |
+| Weight EMA instead of LR decay | 4.810 | | 0.95x |
+| Muon + bigram | 4.672 | 1.58x | **1.58x** |
+| Token superposition + growth | 4.793 | 1.02x | 1.04x |
+| **All six** | **4.637** | 1.54x | **1.86x** |
 
 Full table: [`runs/005/RESULTS.txt`](runs/005/RESULTS.txt). Lab notes: [`notes/log.md`](notes/log.md).
 
