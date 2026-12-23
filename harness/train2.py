@@ -38,7 +38,7 @@ def load_shard(path):
 
 class Loader:
     def __init__(self, split, seed):
-        self.shards = [load_shard(p) for p in sorted(DATA.glob(f"finewebedu_{split}_*.bin"))]
+        self.shards = [load_shard(p) for p in sorted(DATA.glob(f"*_{split}_*.bin"))]
         assert self.shards, f"no {split} shards in {DATA}"
         self.rng = np.random.default_rng(seed)
 
@@ -236,7 +236,14 @@ def main():
     p.add_argument("--eval-batches", type=int, default=20)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--compile", action="store_true", help="torch.compile the model (CUDA)")
+    p.add_argument("--data-dir", default=None, help="shard folder (default: $FINEWEB_DIR or data/finewebedu10B-gpt2)")
+    p.add_argument("--vocab", type=int, default=None, help="vocab size (default 50304, GPT-2 padded)")
     args = p.parse_args()
+    global DATA, VOCAB
+    if args.data_dir:
+        DATA = Path(args.data_dir)
+    if args.vocab:
+        VOCAB = args.vocab
 
     device = "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu"
     torch.manual_seed(args.seed)

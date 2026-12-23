@@ -11,7 +11,8 @@ log S_AB - log S_A - log S_B (0 = multiply, < 0 = overlap).
 
     .venv/bin/python harness/compare2.py runs/004
 """
-import argparse, json, math
+import argparse, json, math, statistics
+from collections import defaultdict
 from pathlib import Path
 
 
@@ -50,39 +51,47 @@ def main():
     p.add_argument("dir")
     p.add_argument("--base", default="base")
     a = p.parse_args()
-    runs = {}
+    raw = defaultdict(list)  # "name@sN" files are seed replicates of "name"
     for f in sorted(Path(a.dir).glob("*.jsonl")):
         cfg, evals, summ = load(f)
         if summ:
-            runs[f.stem] = (cfg, evals, summ)
+            raw[f.stem.split("@")[0]].append((cfg, evals, summ))
+    runs = {}
+    for name, reps in raw.items():
+        losses = [r[2]["final_val_loss"] for r in reps]
+        runs[name] = {"loss": statistics.mean(losses), "sd": statistics.stdev(losses) if len(losses) > 1 else None,
+                      "n": len(losses), "flops": statistics.mean(r[2]["flops"] for r in reps),
+                      "tokens": reps[0][2]["tokens"], "seconds": statistics.mean(r[2]["seconds"] for r in reps),
+                      "evals": reps[0][1]}
     bases = {k: v for k, v in runs.items() if k.startswith(a.base)}
     if len(bases) >= 2:
-        curve = sorted((v[2]["flops"], v[2]["final_val_loss"]) for v in bases.values())
-        note = f"baseline curve from {len(bases)} decayed runs"
+        curve = sorted((v["flops"], v["loss"]) for v in bases.values())
+        note = f"baseline curve from {len(bases)} decayed runs (seed means where replicated)"
     else:
-        (_, evals, _), = bases.values()
-        curve = [(e["flops"], e["val_loss"]) for e in evals]
+        (v,) = bases.values()
+        curve = [(e["flops"], e["val_loss"]) for e in v["evals"]]
         note = "baseline curve from ONE run's evals (pre-decay points: speedups inflated)"
     print(note + "\n")
-    print(f"{'run':<24}{'final loss':>11}{'FLOPs':>11}{'speedup':>9}{'tokens':>12}{'seconds':>9}")
+    print(f"{'run':<36}{'final loss':>11}{'seed sd':>9}{'n':>3}{'FLOPs':>11}{'speedup':>10}{'tokens':>13}")
     speed = {}
-    for name, (cfg, evals, s) in runs.items():
-        fb = flops_to_reach(curve, s["final_val_loss"])
-        sp = fb / s["flops"] if fb else None
+    for name, r in runs.items():
+        fb = flops_to_reach(curve, r["loss"])
+        sp = fb / r["flops"] if fb else None
         speed[name] = sp
-        extrap = fb is not None and s["final_val_loss"] < min(l for _, l in curve)
-        sps = (f"{sp:7.2f}x" + ("*" if extrap else " ")) if sp else "     n/a "
-        print(f"{name:<24}{s['final_val_loss']:>11.4f}{s['flops']:>11.2e}{sps:>9}{s['tokens']:>12,}{s['seconds']:>9.0f}")
+        extrap = fb is not None and r["loss"] < min(l for _, l in curve)
+        sps = (f"{sp:8.2f}x" + ("*" if extrap else " ")) if sp else "      n/a "
+        sd = f"{r['sd']:.4f}" if r["sd"] is not None else "-"
+        print(f"{name:<36}{r['loss']:>11.4f}{sd:>9}{r['n']:>3}{r['flops']:>11.2e}{sps:>10}{r['tokens']:>13,}")
     print("* = beyond the baseline curve, extrapolated (power law through its last two points)")
-    pairs = [n for n in runs if "+" in n]
-    if pairs:
-        print("\ninteraction (log S_AB - log S_A - log S_B; 0 = multiply, <0 = overlap)")
-        for n in pairs:
+    combos = [n for n in runs if "+" in n]
+    if combos:
+        print("\ncombinations: expected (individual speedups multiplied) vs actual")
+        for n in combos:
             parts = n.split("+")
             if all(speed.get(x) for x in parts) and speed.get(n):
-                inter = math.log(speed[n]) - sum(math.log(speed[x]) for x in parts)
                 prod = math.prod(speed[x] for x in parts)
-                print(f"  {n:<22} product {prod:5.2f}x  actual {speed[n]:5.2f}x  interaction {inter:+.3f}")
+                print(f"  {n:<34} expected {prod:5.2f}x  actual {speed[n]:5.2f}x  "
+                      f"actual/expected {speed[n] / prod:5.2f}  (interaction {math.log(speed[n] / prod):+.3f})")
 
 
 if __name__ == "__main__":
