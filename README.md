@@ -6,26 +6,26 @@ Research into making neural-network training much more efficient: reaching the s
 
 ## Findings in brief
 
-1. **Do training-efficiency gains compound? First evidence says yes, possibly better than multiplicatively.** Six pretraining levers were tested alone and combined on a small GPT (FineWeb-Edu, 50M tokens): Muon, model growth, token superposition, sequence-length warmup, hashed bigram tables and weight averaging in place of LR decay. Muon and bigram tables multiply almost exactly (1.47x × 1.08x = 1.58x predicted, 1.58x measured). All six together reach **1.86x against a predicted 1.54x**. That is single-seed and needs replication. No published study measures how these levers interact; see [the novelty checks](notes/novelty/).
+1. **Do training-efficiency gains compound? First evidence says yes, possibly better than multiplicatively.** Six pretraining levers were tested alone and combined on a small GPT (FineWeb-Edu, 50M tokens): Muon, model growth, token superposition, sequence-length warmup, hashed bigram tables and weight averaging in place of LR decay. Muon and bigram tables multiply almost exactly: 1.47x × 1.08x = 1.58x expected, and 1.58x measured. All six together reach **1.86x, where multiplying their individual speedups predicts 1.54x**, so the combination did about 21% better than expected. That is single-seed and needs replication. No published study measures how these levers interact; see [the novelty checks](notes/novelty/).
 2. **Compressing the backward pass doesn't work at this scale.** We measured how much of the backward pass is waste ([details](#2-where-is-the-waste-in-the-backward-pass)). Computing weight gradients from the most informative half of tokens is nearly free late in training, but that caps the end-to-end gain at about 1.2x. A low-rank backward fails outright, because the backpropagated error signal is not low rank and its rank *grows* during training.
 3. **No single lever reaches 10x at small scale; compounding is the only route.** A survey of six directions ([map](notes/directions/README.md)) puts every individual lever at a ceiling of about 1.2–3x against a tuned baseline. Historically, large efficiency gains came from a few scale-dependent shifts plus many modest gains stacking. That makes "do gains multiply or overlap?" the central question.
 
 ## 1. Do efficiency gains compound?
 
-**Setup.** A modern small GPT (RoPE, RMSNorm, QK-norm, ReLU²; d=256, 4 layers, GPT-2 tokenizer) trained on FineWeb-Edu for 50M tokens with 4096 positions per step. Each lever is a flag in [`harness/train2.py`](harness/train2.py). **Speedup** = the FLOPs the baseline needs to reach a run's final validation loss, divided by the FLOPs the run used. The baseline curve comes from three runs (12M/25M/50M tokens), each with its LR fully decayed. Speedups past the 50M-token baseline are extrapolated along its power law. **Interaction** of a combination = log S_combined − Σ log S_individual: 0 means the gains multiply, below 0 means they overlap.
+**Setup.** A modern small GPT (RoPE, RMSNorm, QK-norm, ReLU²; d=256, 4 layers, GPT-2 tokenizer) trained on FineWeb-Edu for 50M tokens with 4096 positions per step. Each lever is a flag in [`harness/train2.py`](harness/train2.py). **Speedup** = the FLOPs the baseline needs to reach a run's final validation loss, divided by the FLOPs the run used. The baseline curve comes from three runs (12M/25M/50M tokens), each with its LR fully decayed. Speedups past the 50M-token baseline are extrapolated along its power law. **Expected** speedup of a combination = the individual speedups multiplied together, which is what you'd get if each lever removed a separate waste. For all six: 1.47 × 1.08 × 1.01 × 1.01 × 1.01 × 0.95 ≈ 1.54x (computed from the unrounded speedups). **Actual vs expected** = measured ÷ expected: about 1.0 means the gains multiply cleanly, below 1 means they overlap (they draw on the same slack), above 1 means they reinforce each other. (`compare2.py` also prints this as a log, the *interaction* = ln(actual/expected).)
 
-| Run | Final val loss | Speedup |
-|---|---|---|
-| Baseline (50M tokens) | 4.797 | 1.00x |
-| Muon | 4.693 | **1.47x** |
-| Hashed bigram table | 4.777 | 1.08x |
-| Sequence-length warmup | 4.797 | 1.01x |
-| Token superposition (s=4, first 25%) | 4.793 | 1.01x |
-| Model growth (half depth for first 25%) | 4.803 | 1.01x |
-| Weight EMA instead of LR decay | 4.810 | 0.95x |
-| Muon + bigram | 4.672 | **1.58x** (product 1.58x; interaction +0.003) |
-| Token superposition + growth | 4.793 | 1.04x (product 1.02x; interaction +0.02) |
-| **All six** | **4.637** | **1.86x** (product 1.54x; interaction **+0.19**) |
+| Run | Final val loss | Speedup | Expected if gains multiply | Actual vs expected |
+|---|---|---|---|---|
+| Baseline (50M tokens) | 4.797 | 1.00x | | |
+| Muon | 4.693 | **1.47x** | | |
+| Hashed bigram table | 4.777 | 1.08x | | |
+| Sequence-length warmup | 4.797 | 1.01x | | |
+| Token superposition (s=4, first 25%) | 4.793 | 1.01x | | |
+| Model growth (half depth for first 25%) | 4.803 | 1.01x | | |
+| Weight EMA instead of LR decay | 4.810 | 0.95x | | |
+| Muon + bigram | 4.672 | **1.58x** | 1.58x | 1.00 (multiply cleanly) |
+| Token superposition + growth | 4.793 | 1.04x | 1.02x | 1.02 |
+| **All six** | **4.637** | **1.86x** | 1.54x | **1.21 (21% better than expected)** |
 
 Full table: [`runs/005/RESULTS.txt`](runs/005/RESULTS.txt). Lab notes: [`notes/log.md`](notes/log.md).
 
