@@ -30,24 +30,17 @@ def seeds(stem):
     return (statistics.mean(v[0] for v in vals), vals[0][1]) if vals else None
 
 
-CELLS = {  # cell -> {lr label: run}
-    "adamw": {"3e-3": seeds("base-50M"), "1.5e-3": final(R9 / "lr1.5e-3-adamw.jsonl") if (R9 / "lr1.5e-3-adamw.jsonl").exists() else None,
-              "6e-3": final(R9 / "lr6e-3-adamw.jsonl") if (R9 / "lr6e-3-adamw.jsonl").exists() else None},
-}
-for cell, default in [("tst", R7 / "tst.jsonl"), ("seqwarm", R7 / "seqwarm.jsonl")]:
-    CELLS[cell] = {"3e-3": final(default)}
-    for lr in ("1.5e-3", "6e-3"):
-        p = R9 / f"lr{lr}-{cell}.jsonl"
-        CELLS[cell][lr] = final(p) if p.exists() else None
-CELLS["muon"] = {"0.02": final(R7 / "muon.jsonl")}
-for m in ("0.01", "0.04"):
-    p = R9 / f"mlr{m}-muon.jsonl"
-    CELLS["muon"][m] = final(p) if p.exists() else None
-for cell in ("muon+tst", "muon+seqwarm"):
-    CELLS[cell] = {}
-    for m in ("0.01", "0.02", "0.04"):
-        p = R9 / f"mlr{m}-{cell}.jsonl"
-        CELLS[cell][m] = final(p) if p.exists() else None
+# cell -> {lr label: (loss, flops)}; defaults from 007, sweeps from 009/010/012
+CELLS = {"adamw": {"3e-3": seeds("base-50M")}, "tst": {"3e-3": final(R7 / "tst.jsonl")},
+         "seqwarm": {"3e-3": final(R7 / "seqwarm.jsonl")}, "muon": {"0.02": final(R7 / "muon.jsonl")},
+         "muon+tst": {}, "muon+seqwarm": {}}
+for d in ("009", "010", "012"):
+    for p in sorted((ROOT / "runs" / d).glob("*lr*-*.jsonl")):
+        lr, cell = p.stem.removeprefix("m").removeprefix("lr").split("-", 1) if p.stem.startswith("mlr") \
+            else p.stem[2:].rsplit("-", 1)   # mlr0.01-muon+tst / lr1.5e-3-tst
+        if cell in CELLS and (v := final(p)):
+            CELLS[cell][lr] = v
+
 
 # baseline curve [(flops, loss)]: single-seed budgets plus the 3-seed mean at 50M
 pts = {final(p)[1]: final(p)[0] for p in R7.glob("base-*M.jsonl") if final(p)}
@@ -62,17 +55,13 @@ def speedup(loss, flops):
 
 
 best = {}
-print(f"{'cell':<14}" + "".join(f"{lr:>10}" for lr in ("1.5e-3/0.01", "3e-3/0.02", "6e-3/0.04")) + f"{'best':>9}{'speedup':>9}")
 for cell, runs in CELLS.items():
-    labels = ["1.5e-3", "3e-3", "6e-3"] if cell in ("adamw", "tst", "seqwarm") else ["0.01", "0.02", "0.04"]
-    vals = [runs.get(l) for l in labels]
-    have = [(v[0], v[1], l) for v, l in zip(vals, labels) if v]
+    have = sorted(((v[0], v[1], l) for l, v in runs.items() if v), key=lambda x: float(x[2]))
     if not have:
         continue
     loss, flops, lr = min(have)
     best[cell] = speedup(loss, flops)
-    cells = "".join(f"{v[0]:>10.4f}" if v else f"{'-':>10}" for v in vals)
-    print(f"{cell:<14}{cells}{lr:>9}{best[cell]:>8.2f}x")
+    print(f"{cell:<14}" + "  ".join(f"{l}:{v:.4f}" for v, _, l in have) + f"   best {lr}  {best[cell]:.2f}x")
 
 print("\nAt each cell's best LR (speedup vs the default-LR baseline curve):")
 base = best.get("adamw", 1.0)

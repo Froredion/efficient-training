@@ -72,3 +72,25 @@ The output head is now 23% of FLOPs (was 80%). The baseline and all-six runs eac
 - **Leave-one-out** (all six = 3.709, sd 0.003): removing muon gives 3.897 (+0.188; the other five together ≈ baseline 3.888), tst 3.735 (+0.025), seqwarm 3.731 (+0.022), ngram 3.720 (+0.010), merge 3.711 (+0.002), grow 3.704 (−0.005).
 - **Reading:** Muon is what makes the stack work. Token superposition and seq warmup add ~0.02 each *with* Muon, though alone they are ~1.0x or worse, so the super-multiplicative effect is Muon × {tst, seqwarm}. Growth and merge add nothing here.
 - **Caveat:** no per-cell LR tuning. tst/seqwarm may simply need a different LR, and Muon may be more LR-robust. Next: LR sweeps on tst, seqwarm, muon+tst, muon+seqwarm to separate synergy from robustness.
+
+## 2026-12-24 — 009: LR sweep (is Muon × {tst, seqwarm} real?)
+
+Every cell swept: AdamW cells at lr 1.5e-3 / 3e-3 / 6e-3, Muon cells at muon-lr 0.01 / 0.02 / 0.04. Analysis: `harness/analyze_009.py`.
+
+| cell | best LR | final loss |
+|---|---|---|
+| adamw | 1.5e-3 (7.5e-4 in 010: 3.815) | 3.827 |
+| tst | 1.5e-3 | 3.850 |
+| seqwarm | 1.5e-3 | 3.819 |
+| muon | 0.01 | 3.745 |
+| muon+tst | 0.01 | 3.720 |
+| muon+seqwarm | 0.01 | 3.739 |
+
+- **The default baseline was mistuned.** Halving the LR alone is worth 1.35x against the old baseline curve (1.44x at 7.5e-4). Every speedup reported in 005–008 is inflated by roughly that factor. Muon at its best is ~1.4x over tuned AdamW, not 1.9x.
+- **Muon × tst survives tuning:** tst alone is 0.84x even at its best LR, yet muon+tst beats the product of its parts by 1.35x (1.62x vs 1.20x expected).
+- **Muon × seqwarm was mistuning:** 1.49x vs 1.42x expected (1.05).
+- **Caveat:** the best LR was the lowest tried in every cell. 010 extends AdamW down (7.5e-4, 3.75e-4) and rebuilds the baseline curve at the best LR. 012 extends tst/seqwarm down to 7.5e-4/3.75e-4 and the Muon cells down to 0.005/0.0025. The interaction is not established until those are in.
+
+## 2026-12-24 — 011 setup: RELEX reproduction check
+
+Our scratch copy of RELEX's code (only change: memory caps for a 16 GB Mac), run on the released Qwen2.5-Math-1.5B trajectory with T_cut=75, gives a step-500 prediction within 0.42% of the released `RELEX-Qwen2.5-Math-1.5B` (relative to the predicted update; worst tensor 1.2%). This is rounding from fp16 deltas, so the pipeline reproduces the paper's method. Note: their code maps target step N to fit-axis 2N for this model (`_infer_scaling`), so "step 500" extrapolates the linear trend to 1000 checkpoint indices. That is a tuned choice; 011 picks targets on a validation split.
