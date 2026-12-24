@@ -1,19 +1,26 @@
-baseline curve from 3 decayed runs (seed means where replicated)
+baseline curve from 4 decayed runs (seed means where replicated)
 
 run                                  final loss  seed sd  n      FLOPs   speedup       tokens
+base-100M                                3.7499        -  1   8.96e+15    1.00x    99,942,400
 base-12M                                 4.4416        -  1   1.12e+15    1.00x    12,492,800
 base-25M                                 4.0895        -  1   2.24e+15    1.00x    24,985,600
 base-50M                                 3.8876   0.0086  3   4.48e+15    1.00x    49,971,200
-grow                                     3.8765        -  1   4.04e+15    1.15x*   49,971,200
+grow                                     3.8765        -  1   4.04e+15    1.17x    49,971,200
+loo-grow                                 3.7039        -  1   4.42e+15    2.57x*   87,449,600
+loo-merge                                3.7113        -  1   4.01e+15    2.73x*   87,449,600
+loo-muon                                 3.8974        -  1   4.01e+15    1.08x    87,449,600
+loo-ngram                                3.7196        -  1   4.01e+15    2.61x*   87,449,600
+loo-seqwarm                              3.7312        -  1   4.04e+15    2.44x*   87,449,600
+loo-tst                                  3.7345        -  1   4.01e+15    2.42x*   49,971,200
 merge                                    3.9342        -  1   4.48e+15    0.85x    49,971,200
-muon+ngram                               3.7494        -  1   4.48e+15    1.64x*   49,971,200
-muon+tst+grow+seqwarm+ngram+merge        3.7092   0.0031  3   4.01e+15    2.12x*   87,449,600
-muon                                     3.7595        -  1   4.48e+15    1.58x*   49,971,200
-ngram                                    3.8836        -  1   4.48e+15    1.01x*   49,971,200
-seqwarm                                  3.8832        -  1   4.42e+15    1.03x*   49,971,200
+muon+ngram                               3.7494        -  1   4.48e+15    2.01x*   49,971,200
+muon+tst+grow+seqwarm+ngram+merge        3.7092   0.0031  3   4.01e+15    2.76x*   87,449,600
+muon                                     3.7595        -  1   4.48e+15    1.90x    49,971,200
+ngram                                    3.8836        -  1   4.48e+15    1.02x    49,971,200
+seqwarm                                  3.8832        -  1   4.42e+15    1.03x    49,971,200
 tst                                      3.9148        -  1   4.48e+15    0.91x    87,449,600
 * = beyond the baseline curve, extrapolated (power law through its last two points)
 
 combinations: expected (individual speedups multiplied) vs actual
-  muon+ngram                         expected  1.60x  actual  1.64x  actual/expected  1.02  (interaction +0.023)
-  muon+tst+grow+seqwarm+ngram+merge  expected  1.47x  actual  2.12x  actual/expected  1.45  (interaction +0.369)
+  muon+ngram                         expected  1.94x  actual  2.01x  actual/expected  1.03  (interaction +0.032)
+  muon+tst+grow+seqwarm+ngram+merge  expected  1.82x  actual  2.76x  actual/expected  1.52  (interaction +0.416)

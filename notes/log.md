@@ -65,3 +65,10 @@ The output head is now 23% of FLOPs (was 80%). The baseline and all-six runs eac
 - **All six: 2.12x vs 1.47x expected (actual/expected 1.45).** The loss gap to the baseline is 0.178, about 20 baseline-sd. The super-multiplicative effect seen in 005/006 holds and grows under a fair model shape and seeds.
 - Two levers that hurt alone (tst, merge) sit inside a combination that beats its expectation. Next: leave-one-out ablations to find which levers carry the interaction.
 - **Caveat:** speedups above 1x are extrapolated beyond the 50M-token baseline. Experiment 008 adds a 100M-token baseline.
+
+## 2026-12-24 — 008: 100M-token baseline and leave-one-out
+
+- **Measured, not extrapolated:** all six reach 3.709 with 4.0e15 FLOPs. The baseline at 8.96e15 FLOPs (100M tokens) reaches 3.750, so the speedup exceeds 2.2x (≈2.8x by extrapolation). With the longer baseline, muon alone is 1.90x (the 1.58x estimate was too low) and muon+ngram is 2.01x.
+- **Leave-one-out** (all six = 3.709, sd 0.003): removing muon gives 3.897 (+0.188; the other five together ≈ baseline 3.888), tst 3.735 (+0.025), seqwarm 3.731 (+0.022), ngram 3.720 (+0.010), merge 3.711 (+0.002), grow 3.704 (−0.005).
+- **Reading:** Muon is what makes the stack work. Token superposition and seq warmup add ~0.02 each *with* Muon, though alone they are ~1.0x or worse, so the super-multiplicative effect is Muon × {tst, seqwarm}. Growth and merge add nothing here.
+- **Caveat:** no per-cell LR tuning. tst/seqwarm may simply need a different LR, and Muon may be more LR-robust. Next: LR sweeps on tst, seqwarm, muon+tst, muon+seqwarm to separate synergy from robustness.
