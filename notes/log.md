@@ -94,3 +94,29 @@ Every cell swept: AdamW cells at lr 1.5e-3 / 3e-3 / 6e-3, Muon cells at muon-lr 
 ## 2026-12-24 — 011 setup: RELEX reproduction check
 
 Our scratch copy of RELEX's code (only change: memory caps for a 16 GB Mac), run on the released Qwen2.5-Math-1.5B trajectory with T_cut=75, gives a step-500 prediction within 0.42% of the released `RELEX-Qwen2.5-Math-1.5B` (relative to the predicted update; worst tensor 1.2%). This is rounding from fp16 deltas, so the pipeline reproduces the paper's method. Note: their code maps target step N to fit-axis 2N for this model (`_infer_scaling`), so "step 500" extrapolates the linear trend to 1000 checkpoint indices. That is a tuned choice; 011 picks targets on a validation split.
+
+## 2026-12-26 — 010 + 012: tuned baseline, full LR sweep
+
+Tuned AdamW lr = 7.5e-4 (3 seeds at 50M: 3.815 / 3.820 / 3.814); baseline curve rebuilt at 12M/25M/50M/100M. Sweeps extended to 3.75e-4 (AdamW cells) and muon-lr 0.0025 (Muon cells); every cell now has an interior optimum. Speedups vs the tuned curve:
+
+| cell | best LR | loss | speedup | expected | actual/expected |
+|---|---|---|---|---|---|
+| adamw | 7.5e-4 | 3.815 | 1.01x | | |
+| tst | 7.5e-4 | 3.818 | 0.99x | | |
+| seqwarm | 7.5e-4 | 3.810 | 1.04x | | |
+| muon | 0.005 | 3.739 | 1.39x | | |
+| muon+tst | 0.01 | 3.720 | 1.50x | 1.38x | 1.09 |
+| muon+seqwarm | 0.005 | 3.728 | 1.47x | 1.44x | 1.02 |
+
+- **With every cell tuned, the levers roughly multiply.** The large super-multiplicative effect of 007/008 (1.45) was mostly mistuning: the default LR was too high for AdamW and for tst/seqwarm, and Muon tolerates a high LR better.
+- **Muon × tst keeps a small residual (+9%),** from a 0.019 loss gap at single seeds where seed sd is 0.003–0.009. Not established; needs seeds.
+- Muon over tuned AdamW: 1.39x at 50M tokens.
+
+## 2026-12-26 — 011: honest RELEX speedup (Qwen2.5-Math-1.5B, MATH 500, greedy)
+
+Real RL curve: 0.598 (step 0) → 0.666 (10) → 0.684 (100) → 0.724 (500); after the first 10 steps it rises ~0.01 per doubling of steps. Analysis: `harness/rl/analyze_011.py` (target picked on even ids, reported on odd ids, paired bootstrap).
+
+- RELEX beat stopping early at every T_cut, by +0.004 to +0.048 on test. No single gain is significant (all 95% CIs include 0).
+- Converted to real RL steps, point speedups are 1.2x–10x, but the CIs span ~0.2x–80x. Because the curve is so flat, a 1-point accuracy error moves the step-equivalent by ~2x. 250 test problems cannot resolve it.
+- The released T_cut=75 → step-500 prediction scored 0.702 vs real step 500 at 0.724 (all 500 problems): RELEX's own setting falls short of the real final checkpoint by ~2 points, matching roughly step 250–300.
+- **Next:** many more problems on a few models (full MATH test, 5000) to shrink the CI ~3x.

@@ -42,11 +42,18 @@ for d in ("009", "010", "012"):
             CELLS[cell][lr] = v
 
 
-# baseline curve [(flops, loss)]: single-seed budgets plus the 3-seed mean at 50M
-pts = {final(p)[1]: final(p)[0] for p in R7.glob("base-*M.jsonl") if final(p)}
-b50 = seeds("base-50M")
-pts[b50[1]] = b50[0]
-curve = sorted(pts.items())
+# baseline curve [(flops, loss)]: the tuned-LR curve from 010 (lr 7.5e-4) if present, else 007's default-LR one
+def curve_from(d, stem):
+    pts = {final(p)[1]: final(p)[0] for p in d.glob(f"{stem}-*M.jsonl") if final(p)}
+    vals = [final(p) for p in d.glob(f"{stem}-50M@s*.jsonl") if final(p)]
+    if vals:
+        pts[vals[0][1]] = statistics.mean(v[0] for v in vals)
+    return sorted(pts.items())
+
+
+R10 = ROOT / "runs/010"
+curve = curve_from(R10, "tuned-base") if list(R10.glob("tuned-base-*")) else curve_from(R7, "base")
+print("baseline curve:", ", ".join(f"{f:.2e}:{l:.4f}" for f, l in curve))
 
 
 def speedup(loss, flops):
@@ -64,7 +71,7 @@ for cell, runs in CELLS.items():
     print(f"{cell:<14}" + "  ".join(f"{l}:{v:.4f}" for v, _, l in have) + f"   best {lr}  {best[cell]:.2f}x")
 
 print("\nAt each cell's best LR (speedup vs the default-LR baseline curve):")
-base = best.get("adamw", 1.0)
+base = 1.0 if list(R10.glob("tuned-base-*")) else best.get("adamw", 1.0)
 for combo, a, b in [("muon+tst", "muon", "tst"), ("muon+seqwarm", "muon", "seqwarm")]:
     if all(k in best for k in (combo, a, b)):
         # parts relative to the tuned AdamW baseline, so a mistuned default baseline doesn't inflate them
