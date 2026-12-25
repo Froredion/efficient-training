@@ -13,6 +13,9 @@ Levers (each off by default):
                        positions per step held constant
   --ngram              hashed bigram embedding table added to every layer's input
   --merge BETA         no LR decay; evaluate an EMA of the weights instead (baseline decays to 0)
+  --topk FRAC          keep only the top FRAC of each token's MLP activations (after ReLU^2), zero the rest;
+                       --topk-anneal F ramps the kept fraction from 1 down to FRAC over the first F of steps;
+                       --topk-ste passes gradients through the zeroed units (Q-Sparse's straight-through estimator)
 
     .venv/bin/python harness/train2.py --name base
 """
@@ -51,6 +54,19 @@ class Loader:
 
 
 # ---------------------------------------------------------------- model
+def topk_act(h, frac, ste=False):
+    """Keep each row's top round(frac*width) entries of h, zero the rest. h >= 0 (post-ReLU^2), so ties at 0
+    keep zeros, which changes nothing. ste: the backward pass treats the mask as identity."""
+    k = max(1, round(frac * h.size(-1)))
+    if k >= h.size(-1):
+        return h
+    hd = h.detach()
+    drop = hd < hd.topk(k, dim=-1).values[..., -1:]
+    if ste:
+        return h - (h * drop).detach()
+    return h.masked_fill(drop, 0.0)
+
+
 def rope(x, cos, sin):
     x1, x2 = x[..., ::2], x[..., 1::2]
     return torch.stack((x1 * cos - x2 * sin, x1 * sin + x2 * cos), dim=-1).flatten(-2)
@@ -66,6 +82,7 @@ class Block(nn.Module):
         self.out = nn.Linear(4 * d, d, bias=False)
         nn.init.zeros_(self.proj.weight)
         nn.init.zeros_(self.out.weight)
+        self.topk, self.topk_ste, self.active = 1.0, False, None  # active: nonzero MLP share at last eval
 
     def forward(self, x, cos, sin):
         B, T, C = x.shape
@@ -75,7 +92,11 @@ class Block(nn.Module):
         q, k = rope(q, cos, sin), rope(k, cos, sin)
         y = F.scaled_dot_product_attention(q, k, v, is_causal=True)
         x = x + self.proj(y.transpose(1, 2).reshape(B, T, C))
-        return x + self.out(F.relu(self.fc(F.rms_norm(x, (C,)))).square())
+        h = F.relu(self.fc(F.rms_norm(x, (C,)))).square()
+        h = topk_act(h, self.topk, self.topk_ste)
+        if not self.training:
+            self.active = (h > 0).float().mean().item()
+        return x + self.out(h)
 
 
 class GPT(nn.Module):
@@ -232,6 +253,9 @@ def main():
     p.add_argument("--seqwarm", type=float, default=None)
     p.add_argument("--ngram", action="store_true")
     p.add_argument("--merge", type=float, default=None, help="EMA beta")
+    p.add_argument("--topk", type=float, default=None, help="kept fraction of MLP activations")
+    p.add_argument("--topk-anneal", type=float, default=0.0, help="ramp kept fraction 1 -> topk over this share of steps")
+    p.add_argument("--topk-ste", action="store_true")
     p.add_argument("--eval-every", type=int, default=100)
     p.add_argument("--eval-batches", type=int, default=20)
     p.add_argument("--seed", type=int, default=0)
@@ -277,7 +301,8 @@ def main():
             with autocast:
                 losses.append(F.cross_entropy(m(x).float().flatten(0, 1), y.flatten()).item())
         model.train()
-        return sum(losses) / len(losses)
+        act = [b.active for b in m.blocks if b.active is not None]
+        return sum(losses) / len(losses), (round(sum(act) / len(act), 4) if act else None)
 
     out = Path(args.out); out.mkdir(parents=True, exist_ok=True)
     log = open(out / f"{args.name}.jsonl", "w")
@@ -299,9 +324,10 @@ def main():
             compiled = torch.compile(model) if args.compile else None
         if step % args.eval_every == 0 or step == args.steps:
             sync(); train_time += time.perf_counter() - t0
-            vl = evaluate()
+            vl, active = evaluate()
             rec = {"type": "eval", "step": step, "val_loss": round(vl, 4), "flops": flops,
-                   "tokens": tokens, "seconds": round(train_time, 1), "layers": len(model.blocks)}
+                   "tokens": tokens, "seconds": round(train_time, 1), "layers": len(model.blocks),
+                   "mlp_active": active}
             log.write(json.dumps(rec) + "\n"); log.flush()
             print(f"step {step:5d}  val {vl:.4f}  flops {flops:.3e}  {train_time:6.0f}s", flush=True)
             t0 = time.perf_counter()
@@ -313,6 +339,11 @@ def main():
                 g.setdefault("base_lr", g["lr"])
                 g["lr"] = g["base_lr"] * m
 
+        if args.topk is not None:
+            anneal = int(args.steps * args.topk_anneal)
+            frac = args.topk if step >= anneal else 1 - (1 - args.topk) * step / anneal
+            for b in model.blocks:
+                b.topk, b.topk_ste = frac, args.topk_ste
         group = tst_s if step < tst_steps else 1
         T = seq_len(step, args.seq, seqwarm_steps)
         B = positions // T

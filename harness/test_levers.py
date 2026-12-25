@@ -6,7 +6,7 @@ import torch
 import torch.nn.functional as F
 from torch.utils.flop_counter import FlopCounterMode
 
-from train2 import GPT, VOCAB, Loader, grow, seq_len, tst_loss
+from train2 import GPT, VOCAB, Loader, grow, seq_len, topk_act, tst_loss
 
 torch.manual_seed(0)
 D, L, H = 64, 4, 2
@@ -77,6 +77,34 @@ def test_eval_batches_distinct():
     ld = Loader("val", 1234)
     a, _ = ld.batch(2, 16, "cpu"); b, _ = ld.batch(2, 16, "cpu")
     assert not torch.equal(a, b)
+
+
+def test_topk_keeps_k_largest_per_row():
+    h = torch.rand(3, 7, 40)
+    y = topk_act(h, 0.25)
+    assert ((y > 0).sum(-1) == 10).all()
+    want = torch.zeros_like(h).scatter(-1, h.topk(10, -1).indices, h.topk(10, -1).values)
+    assert torch.equal(y, want)
+    assert torch.equal(topk_act(h, 1.0), h)
+
+
+def test_topk_gradients_hard_vs_ste():
+    h = torch.rand(2, 40, requires_grad=True)
+    topk_act(h, 0.25).sum().backward()
+    assert torch.equal(h.grad, (topk_act(h.detach(), 0.25) > 0).float()), "hard mask: grad only on kept units"
+    h.grad = None
+    y = topk_act(h, 0.25, ste=True)
+    assert torch.equal(y, topk_act(h.detach(), 0.25))
+    y.sum().backward()
+    assert torch.equal(h.grad, torch.ones_like(h)), "STE: grad passes through every unit"
+
+
+def test_topk_model_logs_active_share():
+    m = GPT(D, L, H).eval()
+    for b in m.blocks:
+        b.topk = 0.1
+    m(torch.randint(0, VOCAB, (2, 8)))
+    assert all(0 < b.active <= round(0.1 * 4 * D) / (4 * D) + 1e-6 for b in m.blocks)
 
 
 if __name__ == "__main__":
