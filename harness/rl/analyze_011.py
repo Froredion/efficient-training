@@ -29,6 +29,7 @@ for p in glob.glob(str(R / "relex-c*-step*.jsonl")):
 ids = sorted(real[0])
 complete = lambda d: all(i in d for i in ids)
 pred = {k: v for k, v in pred.items() if complete(v)}
+real = {k: v for k, v in real.items() if complete(v)}  # after rescoring, only models scored on every problem
 val = np.array([i for i in ids if i % 2 == 0]); test = np.array([i for i in ids if i % 2 == 1])
 
 
