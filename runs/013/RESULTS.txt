@@ -1,0 +1,66 @@
+== runs ==
+s2.7M@0.25: nonembed 2.65M tokens 13M flops 4.305e+14 loss 4.8057
+s2.7M@0.5: nonembed 2.65M tokens 27M flops 8.610e+14 loss 4.5598
+s2.7M@1.0: nonembed 2.65M tokens 53M flops 1.722e+15 loss 4.2020
+m4.7M@0.25: nonembed 4.72M tokens 24M flops 1.187e+15 loss 4.4947
+m4.7M@0.5: nonembed 4.72M tokens 47M flops 2.375e+15 loss 4.1086
+m4.7M@1.0: nonembed 4.72M tokens 94M flops 4.750e+15 loss 3.9299
+l10.6M@0.25: nonembed 10.62M tokens 53M flops 5.135e+15 loss 3.9731
+l10.6M@0.5: nonembed 10.62M tokens 106M flops 1.027e+16 loss 3.7649
+l10.6M@1.0: nonembed 10.62M tokens 212M flops 2.054e+16 loss 3.6351
+
+== token shares (labels at each model's final exposure counts) ==
+  rare (c4<100), not copyable        0.797 of tokens, 0.925 of loss (l10.6M final)
+  fact-like & rare & not copyable    0.116 of tokens, 0.155 of loss (l10.6M final)
+  fact-like (any count)              0.157 of tokens, 0.168 of loss (l10.6M final)
+  copyable                           0.146 of tokens, 0.054 of loss (l10.6M final)
+  frequent (c4>=1000)                0.012 of tokens, 0.003 of loss (l10.6M final)
+
+== share of the loss DROP by category (f-hat) ==
+s2.7M@0.5 -> s2.7M@1.0 (compute x2.00, drop 0.3578)
+    rare (c4<100), not copyable        +0.451
+    fact-like & rare & not copyable    +0.081
+    fact-like (any count)              +0.285
+    copyable                           +0.535
+    frequent (c4>=1000)                +0.000
+m4.7M@0.5 -> m4.7M@1.0 (compute x2.00, drop 0.1787)
+    rare (c4<100), not copyable        +0.734
+    fact-like & rare & not copyable    +0.146
+    fact-like (any count)              +0.224
+    copyable                           +0.234
+    frequent (c4>=1000)                +0.001
+l10.6M@0.5 -> l10.6M@1.0 (compute x2.00, drop 0.1299)
+    rare (c4<100), not copyable        +0.805
+    fact-like & rare & not copyable    +0.150
+    fact-like (any count)              +0.203
+    copyable                           +0.144
+    frequent (c4>=1000)                +0.002
+s2.7M@1.0 -> m4.7M@1.0 (compute x2.76, drop 0.2722)
+    rare (c4<100), not copyable        +0.739
+    fact-like & rare & not copyable    +0.138
+    fact-like (any count)              +0.215
+    copyable                           +0.225
+    frequent (c4>=1000)                +0.000
+m4.7M@1.0 -> l10.6M@1.0 (compute x4.32, drop 0.2948)
+    rare (c4<100), not copyable        +0.811
+    fact-like & rare & not copyable    +0.150
+    fact-like (any count)              +0.198
+    copyable                           +0.134
+    frequent (c4>=1000)                +0.002
+
+== exposure curve: mean loss by 4-gram training count (log2 buckets), final checkpoints ==
+  count         s2.7M     m4.7M    l10.6M   tokens
+  [    0,    1)    5.282     5.161     5.031   0.458
+  [    1,    2)    3.994     3.940     3.916   0.079
+  [    2,    4)    3.582     3.526     3.512   0.066
+  [    4,    8)    3.214     3.161     3.162   0.055
+  [    8,   16)    2.897     2.857     2.834   0.048
+  [   16,   32)    2.566     2.503     2.528   0.040
+  [   32,   64)    2.301     2.177     2.188   0.033
+  [   64,  128)    1.945     1.869     1.843   0.026
+  [  128,  256)    1.500     1.488     1.552   0.019
+  [  256,  512)    1.176     1.204     1.245   0.013
+  [  512, 1024)    1.161     0.966     1.066   0.008
+  [ 1024, 4096)    0.649     0.979     0.979   0.007
+  [ 4096,16384)    0.066     0.425     0.631   0.001
+  [16384,  inf)        -         -     0.067   0.000

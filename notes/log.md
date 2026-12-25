@@ -120,3 +120,36 @@ Real RL curve: 0.598 (step 0) → 0.666 (10) → 0.684 (100) → 0.724 (500); af
 - Converted to real RL steps, point speedups are 1.2x–10x, but the CIs span ~0.2x–80x. Because the curve is so flat, a 1-point accuracy error moves the step-equivalent by ~2x. 250 test problems cannot resolve it.
 - The released T_cut=75 → step-500 prediction scored 0.702 vs real step 500 at 0.724 (all 500 problems): RELEX's own setting falls short of the real final checkpoint by ~2 points, matching roughly step 250–300.
 - **Next:** many more problems on a few models (full MATH test, 5000) to shrink the CI ~3x.
+
+## 2026-12-26 — 013: how much of the loss drop is fact-like? (ceiling for "learn more per exposure")
+
+**Question.** If a method made facts stick in far fewer exposures, how much compute would it save at equal loss? That depends on f, the fact-like share of the loss drop (`notes/frontier/fact-learning-ceiling.md` §4.2: 2x needs f ≥ 0.35 with a 10x effective multiplier). Novelty: `notes/novelty/fact-exposures.md` (partly claimed; nobody has measured f).
+
+**Setup** (`harness/fact_ceiling.py`, `experiments/013-fact-ceiling.sh`, table `runs/013/RESULTS.txt`). AdamW models of 2.65M / 4.72M / 10.6M non-embedding params (d 192/256/384, 6 layers, LR 1.5e-3·384/d), 20 tokens/param (53M / 94M / 212M tokens), one pass over a fixed sequential 8k-BPE FineWeb-Edu stream, so every held-out 4-gram's exposure count is exact. The 25% and 50% checkpoints are WSD decay branches, each equal to a standalone shorter run. 4M held-out val tokens are scored per token and labelled:
+- 4-gram training count;
+- in-context copyable (the bigram appeared earlier in the window);
+- fact-like (a capitalized word not at sentence start, its continuation pieces, or digits). A hand check of 60 random samples gave about 85% precision; the misses are title-case headings and all-caps lines.
+
+**Share of the loss drop** (doubling compute within a run, 50% → 100%; and across sizes at the final checkpoint):
+
+| step | fact-like, rare (<100), not copyable | fact-like, any count | copyable | rare, not copyable |
+|---|---|---|---|---|
+| 2.7M: 50% → 100% | 0.08 | 0.29 | 0.54 | 0.45 |
+| 4.7M: 50% → 100% | 0.15 | 0.22 | 0.23 | 0.73 |
+| 10.6M: 50% → 100% | 0.15 | 0.20 | 0.14 | 0.81 |
+| 2.7M → 4.7M | 0.14 | 0.22 | 0.23 | 0.74 |
+| 4.7M → 10.6M | 0.15 | 0.20 | 0.13 | 0.81 |
+
+Level share at 10.6M: fact-like rare non-copyable tokens are 12% of tokens and 15.5% of loss.
+
+**What it shows.**
+- **f ≈ 0.15 (narrow) to 0.20 (any count), flat with size** after the smallest model. Under the decision rule (drop if f < 0.25), this direction is **dropped for the loss bar**. Reading §4.2 at f = 0.15–0.20, the ceiling is about 1.1x (r = 2, clean-data capacity) to about 1.4–1.5x (r = 10). It does not reach 2x.
+- "Rare, not copyable" carries 80% of the drop, but at this data size almost every 4-gram is rare (46% of held-out 4-grams were never seen). That category is generalization to new contexts, not fact storage, so it is not a fact-specific target.
+- **Exposure curve:** loss falls steadily with 4-gram count, to half its count-0 value at about 16–32 exposures. At a *fixed* exposure count the three sizes are within ~0.05 nats. Bigger models gain mostly on never-seen 4-grams (5.28 → 5.03), not by acquiring seen ones faster. At this scale, scale does not speed up acquisition.
+- Copying (induction) is learned early: its share of the drop falls from 0.54 to 0.14 with size.
+
+**Caveats.**
+- These are tiny models; f at the frontier could differ. The note predicted Mac scale would *under*-estimate f, but f here is flat from 4.7M to 10.6M.
+- The fact heuristic has unknown recall and misses long-range facts (a name tied to an attribute 50 tokens back).
+- 4-gram counts proxy exposures only for local facts.
+- One seed. The LR is slightly off the tuned optimum (010: 7.5e-4 beats 1.5e-3 at d=384 by about 0.012 nats).
