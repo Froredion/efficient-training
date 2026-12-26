@@ -173,3 +173,18 @@ Level share at 10.6M: fact-like rare non-copyable tokens are 12% of tokens and 1
 - **ReLU² already disentangles on its own.** The baseline ends with only ~12% of MLP units active (50% at init, 13.5% by step 2000). So a 25% cap almost never binds, which is why it equals the baseline. The single-seed k selection picked 25% by noise; the LR, STE and anneal sweeps at that k test a nearly inactive cap.
 - **Forcing sparser than natural is free down to ~7.5% active, then costs.** Keep-10% (7.5% active, ~40% fewer active units than natural) matches the baseline; keep-5% (4.5%) loses 0.02 nats (0.94x). That is milder than Q-Sparse predicts for a small model, but it is an inference/kernel saving, not a training-loss one.
 - Takeaway for "interpretable training is more efficient": at this scale the model already finds a sparse code with ReLU², and pushing it further neither helps nor (moderately) hurts loss per token. A training-time win would have to come from skipping the zeroed compute (sparse kernels for the ~88% inactive units), which this harness does not measure.
+
+## 2026-12-26 — 013a: Muon × tst with 3 seeds
+
+Two more seeds per cell at its tuned LR (AdamW baseline already had 3). Final loss at 50M tokens, mean ± sd over 3 seeds, speedup vs the tuned AdamW curve:
+
+| cell | losses | mean ± sd | speedup |
+|---|---|---|---|
+| adamw (7.5e-4) | 3.8151 / 3.8200 / 3.8141 | 3.8164 ± 0.0032 | 1.00x |
+| muon (0.005) | 3.7387 / 3.7390 / 3.7391 | 3.7389 ± 0.0002 | 1.39x |
+| tst (7.5e-4) | 3.8181 / 3.8220 / 3.8151 | 3.8184 ± 0.0035 | 0.99x |
+| muon+tst (0.01) | 3.7202 / 3.7247 / 3.7327 | 3.7259 ± 0.0063 | 1.47x |
+
+- **actual/expected = 1.06** (seed bootstrap 95% CI 1.04–1.09). The interaction is real but small: tst does nothing alone and adds ~6% on top of Muon. The single-seed +9% was partly seed luck; seed 0 of muon+tst was its best seed (LR picked on it).
+- Bootstrap over 3 seeds understates uncertainty; treat the lower bound loosely.
+- The 2000-problem RELEX rescoring (013b) never ran the first time (no output, cause unknown, likely memory pressure from concurrent 014 runs). Relaunched 2026-12-26 15:30; log in `runs/013/rescore.log`.
