@@ -13,6 +13,9 @@ Levers (each off by default):
                        positions per step held constant
   --ngram              hashed bigram embedding table added to every layer's input
   --merge BETA         no LR decay; evaluate an EMA of the weights instead (baseline decays to 0)
+ --oe M,N,K           over-encoding (Huang et al. 2025, arXiv 2501.16975): the input embedding becomes the mean of
+                       the token embedding and K*(N-1) hashed 2..N-gram embeddings (each table ~M rows x d/(K(N-1)),
+                       projected to d). Lookups cost no FLOPs; the projections are counted.
   --topk FRAC          keep only the top FRAC of each token's MLP activations (after ReLU^2), zero the rest;
                        --topk-anneal F ramps the kept fraction from 1 down to FRAC over the first F of steps;
                        --topk-ste passes gradients through the zeroed units (Q-Sparse's straight-through estimator)
@@ -113,12 +116,80 @@ class Block(nn.Module):
         return x + self.out(h)
 
 
+class OverEncoder(nn.Module):
+    """Hierarchical hashed n-gram input embeddings, as Algorithm 1 of arXiv 2501.16975.
+
+    The tables are buffers trained with lazy Adam: each step gathers only the rows the batch uses into
+    leaf tensors (`leaves`), and `step` updates just those rows (Adam moments of untouched rows are left
+    alone, as in TF LazyAdam). Dense gradients over millions of rows made a step ~8x slower."""
+
+    def __init__(self, d, m, n, k):
+        super().__init__()
+        self.m, self.n, self.k = m, n, k
+        w = d // (k * (n - 1))
+        self.sizes = [m + 2 * j for j in range(k * (n - 1))]
+        for j, sz in enumerate(self.sizes):
+            self.register_buffer(f"table{j}", torch.randn(sz, w) * 0.02)
+            self.register_buffer(f"exp_avg{j}", torch.zeros(sz, w))
+            self.register_buffer(f"exp_sq{j}", torch.zeros(sz, w))
+        self.projs = nn.ModuleList(nn.Linear(w, d, bias=False) for _ in self.sizes)
+        for p in self.projs:
+            nn.init.normal_(p.weight, std=w ** -0.5)
+        self.stash, self.t = [], 0
+
+    def ids(self, idx, i):
+        """i-gram id ending at each position (zero-padded on the left), as an integer below VOCAB**i."""
+        g = idx.clone()
+        for s in range(1, i):
+            g = g + F.pad(idx[:, :-s], (s, 0)) * VOCAB ** s
+        return g
+
+    def forward(self, idx):
+        train = self.training and torch.is_grad_enabled()
+        self.stash = []
+        out = 0
+        for i in range(2, self.n + 1):
+            g = self.ids(idx, i)
+            for j in range(self.k):
+                t = (i - 2) * self.k + j
+                h = g % self.sizes[t]
+                table = getattr(self, f"table{t}")
+                if train:
+                    u, inv = torch.unique(h, return_inverse=True)
+                    rows = table[u].requires_grad_()
+                    self.stash.append((t, u, rows))
+                    e = rows[inv]
+                else:
+                    e = table[h]
+                out = out + self.projs[t](e)
+        return out
+
+    def leaves(self):
+        return [r for _, _, r in self.stash]
+
+    @torch.no_grad()
+    def step(self, lr, betas=(0.9, 0.95), eps=1e-10):
+        self.t += 1
+        b1, b2 = betas
+        c1, c2 = 1 - b1 ** self.t, 1 - b2 ** self.t
+        for t, u, rows in self.stash:
+            if rows.grad is None:
+                continue
+            m, v = getattr(self, f"exp_avg{t}"), getattr(self, f"exp_sq{t}")
+            mu = m[u].mul_(b1).add_(rows.grad, alpha=1 - b1)
+            vu = v[u].mul_(b2).addcmul_(rows.grad, rows.grad, value=1 - b2)
+            m[u], v[u] = mu, vu
+            getattr(self, f"table{t}")[u] = rows.detach() - lr * (mu / c1) / ((vu / c2).sqrt() + eps)
+        self.stash = []
+
+
 class GPT(nn.Module):
-    def __init__(self, d, layers, heads, ngram=False, ngram_rows=1, qk_gain=False, softcap=None):
+    def __init__(self, d, layers, heads, ngram=False, ngram_rows=1, qk_gain=False, softcap=None, oe=None):
         super().__init__()
         self.d, self.heads, self.softcap = d, heads, softcap
         self.ngram_n = VOCAB * ngram_rows
         self.tok = nn.Embedding(VOCAB, d)
+        self.oe = OverEncoder(d, *oe) if oe else None
         self.blocks = nn.ModuleList(Block(d, heads) for _ in range(layers))
         self.head = nn.Linear(d, VOCAB, bias=False)
         nn.init.normal_(self.tok.weight, std=0.02)
@@ -144,6 +215,8 @@ class GPT(nn.Module):
         """idx: (B, T*group). With group>1 each position is the mean embedding of `group` tokens."""
         B = idx.size(0)
         x = self.tok(idx)
+        if self.oe is not None and group == 1:
+            x = (x + self.oe(idx)) / (1 + self.oe.k * (self.oe.n - 1))
         if group > 1:
             x = x.view(B, -1, group, self.d).mean(2)
         T = x.size(1)
@@ -276,6 +349,7 @@ def main():
     p.add_argument("--seqwarm", type=float, default=None)
     p.add_argument("--ngram", action="store_true")
     p.add_argument("--merge", type=float, default=None, help="EMA beta")
+    p.add_argument("--oe", default=None, help="M,N,K over-encoding")
     p.add_argument("--topk", type=float, default=None, help="kept fraction of MLP activations")
     p.add_argument("--topk-anneal", type=float, default=0.0, help="ramp kept fraction 1 -> topk over this share of steps")
     p.add_argument("--topk-ste", action="store_true")
@@ -307,8 +381,9 @@ def main():
     heads = max(1, args.d // 64)
 
     grow_step = int(args.steps * args.grow) if args.grow else 0
+    oe = tuple(int(float(v)) for v in args.oe.split(",")) if args.oe else None
     model = GPT(args.d, args.layers // 2 if grow_step else args.layers, heads, args.ngram,
-                args.ngram_rows, args.qk_gain, args.softcap).to(device)
+                args.ngram_rows, args.qk_gain, args.softcap, oe).to(device)
     opts = build_optimizers(model, args)
     tst_s, tst_steps = 1, 0
     if args.tst:
@@ -337,7 +412,8 @@ def main():
     out = Path(args.out); out.mkdir(parents=True, exist_ok=True)
     log = open(out / f"{args.name}.jsonl", "w")
     log.write(json.dumps({"type": "config", **vars(args), "device": device,
-                          "params": sum(p.numel() for p in model.parameters())}) + "\n")
+                          "params": sum(p.numel() for p in model.parameters()),
+                          "oe_table_params": sum(model.oe.sizes) * model.oe.table0.size(1) if model.oe is not None else 0}) + "\n")
     flops = tokens = 0
     t0, train_time = time.perf_counter(), 0.0
     sync = (lambda: torch.mps.synchronize()) if device == "mps" else (
@@ -385,9 +461,12 @@ def main():
             logits = fwd(x, group).float()
         loss = tst_loss(logits, x, group) if group > 1 else F.cross_entropy(logits.flatten(0, 1), y.flatten())
         loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        oe_leaves = model.oe.leaves() if model.oe is not None else []
+        torch.nn.utils.clip_grad_norm_(list(model.parameters()) + oe_leaves, 1.0)
         for o in opts:
             o.step(); o.zero_grad(set_to_none=True)
+        if model.oe is not None:
+            model.oe.step(args.embed_lr * m)
         if args.merge is not None:
             with torch.no_grad():
                 if ema is None:

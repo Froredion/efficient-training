@@ -6,7 +6,7 @@ import torch
 import torch.nn.functional as F
 from torch.utils.flop_counter import FlopCounterMode
 
-from train2 import GPT, VOCAB, Loader, Muon, grow, seq_len, topk_act, tst_loss
+from train2 import GPT, VOCAB, Loader, Muon, OverEncoder, grow, seq_len, topk_act, tst_loss
 
 torch.manual_seed(0)
 D, L, H = 64, 4, 2
@@ -141,6 +141,46 @@ def test_cautious_wd_decays_only_aligned_coordinates():
     aligned = (upd * w0) > 0
     want = torch.where(aligned, plain - 0.05 * w0, plain)
     assert torch.allclose(w.detach(), want, atol=1e-5)
+
+
+def test_oe_ngram_ids_and_causality():
+    oe = OverEncoder(D, 1000, 3, 2)
+    idx = torch.randint(0, VOCAB, (2, 9))
+    g3 = oe.ids(idx, 3)
+    assert g3[0, 5].item() == idx[0, 5] + idx[0, 4] * VOCAB + idx[0, 3] * VOCAB ** 2
+    assert g3[0, 0].item() == idx[0, 0], "left padding is zero"
+    m = GPT(D, L, H, oe=(1000, 3, 2)).eval()
+    out = m(idx)
+    idx2 = idx.clone(); idx2[:, 6] = (idx2[:, 6] + 1) % VOCAB
+    out2 = m(idx2)
+    assert torch.allclose(out[:, :6], out2[:, :6], atol=1e-5), "causal: earlier positions unchanged"
+    assert not torch.allclose(out[:, 6:9], out2[:, 6:9]), "positions 6..8 see token 6 through their n-grams"
+
+
+def test_oe_flops_count_projections_not_tables():
+    base, big = GPT(D, L, H), GPT(D, L, H, oe=(5000, 3, 2))
+    proj = sum(p.numel() for p in big.oe.projs.parameters())
+    assert big.flops_per_position(16) - base.flops_per_position(16) == 6 * proj
+
+
+def test_oe_lazy_adam_matches_dense_adam_on_touched_rows():
+    torch.manual_seed(1)
+    oe = OverEncoder(D, 50, 2, 1).train()
+    table0 = oe.table0.clone()
+    dense = torch.nn.Parameter(table0.clone())
+    opt = torch.optim.Adam([dense], lr=1e-2, betas=(0.9, 0.95), eps=1e-10)
+    idx = torch.randint(0, VOCAB, (2, 6))
+    h = oe.ids(idx, 2) % oe.sizes[0]
+    for _ in range(3):
+        oe(idx).square().sum().backward()
+        oe.step(1e-2)
+        oe.projs.zero_grad()
+        oe.projs[0](dense[h]).square().sum().backward()
+        opt.step(); opt.zero_grad()
+    used = torch.unique(h)
+    assert torch.allclose(oe.table0[used], dense.detach()[used], atol=1e-6)
+    rest = torch.ones(oe.sizes[0], dtype=torch.bool); rest[used] = False
+    assert torch.equal(oe.table0[rest], table0[rest]), "untouched rows unchanged"
 
 
 if __name__ == "__main__":
