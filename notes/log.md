@@ -153,3 +153,23 @@ Level share at 10.6M: fact-like rare non-copyable tokens are 12% of tokens and 1
 - The fact heuristic has unknown recall and misses long-range facts (a name tied to an attribute 50 tokens back).
 - 4-gram counts proxy exposures only for local facts.
 - One seed. The LR is slightly off the tuned optimum (010: 7.5e-4 beats 1.5e-3 at d=384 by about 0.012 nats).
+
+## 2026-12-26 — 014: top-k cap on MLP activations (interpretability-style disentangling)
+
+**Question.** Does keeping only the top k% of each token's MLP activations (after ReLU²) reach the tuned baseline's loss with less compute? Norm (Q-Sparse): high activation sparsity costs loss, most at small sizes. Counter-hypothesis: less superposition interference speeds learning at small width. Novelty: `notes/novelty/topk-activations.md` (unclaimed as a training-efficiency claim). Bars set in advance: drop < 1.05x, pass ≥ 1.10x, and ≥ 1.05x kept on top of Muon. Setup as 010 (d=384×6, 50M tokens). top-k skips no matmul FLOPs here, so a gain could only be loss per token. Script `experiments/014-topk-mlp.sh`, analysis `harness/analyze_014.py`, table `runs/014/RESULTS.txt`.
+
+| run | seeds | loss | speedup vs tuned AdamW | MLP units active at end |
+|---|---|---|---|---|
+| AdamW 7.5e-4 (010 + rerun) | 4 | 3.8159 ± 0.0028 | 1.00x | 11.9% (natural ReLU²) |
+| keep 5% | 1 | 3.8358 | 0.94x | 4.5% |
+| keep 10% | 1 | 3.8170 | 1.00x | 7.5% |
+| keep 25% | 3 | 3.8147 ± 0.0062 | 1.01x | 11.4% |
+| keep 25%, annealed / STE | 1 / 1 | 3.8125 / 3.8195 | 1.02x / 0.99x | 11.2% / 11.3% |
+| keep 25%, LR 3.75e-4 / 1.5e-3 | 1 / 1 | 3.8569 / 3.8317 | 0.88x / 0.95x | |
+| Muon 0.005 | 3 | 3.7389 | 1.39x | |
+| Muon + keep 25% | 3 | 3.7363 ± 0.0068 | 1.40x (1.01x over Muon) | 16.5% |
+
+- **Dropped: no speedup.** The best cell gains 0.001 nats over AdamW and 0.003 over Muon, both inside seed noise (sd 0.003–0.007).
+- **ReLU² already disentangles on its own.** The baseline ends with only ~12% of MLP units active (50% at init, 13.5% by step 2000). So a 25% cap almost never binds, which is why it equals the baseline. The single-seed k selection picked 25% by noise; the LR, STE and anneal sweeps at that k test a nearly inactive cap.
+- **Forcing sparser than natural is free down to ~7.5% active, then costs.** Keep-10% (7.5% active, ~40% fewer active units than natural) matches the baseline; keep-5% (4.5%) loses 0.02 nats (0.94x). That is milder than Q-Sparse predicts for a small model, but it is an inference/kernel saving, not a training-loss one.
+- Takeaway for "interpretable training is more efficient": at this scale the model already finds a sparse code with ReLU², and pushing it further neither helps nor (moderately) hurts loss per token. A training-time win would have to come from skipping the zeroed compute (sparse kernels for the ~88% inactive units), which this harness does not measure.

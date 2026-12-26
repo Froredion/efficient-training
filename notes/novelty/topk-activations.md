@@ -27,3 +27,7 @@ Two caveats for interpreting the result:
 - In our harness top-k skips no matmul FLOPs, so any speedup is loss per token alone. Sparse-kernel FLOP savings would be extra and are not counted.
 
 Prediction from Q-Sparse: < 1.0× at 5–10% kept. A result ≥ 1.10× would contradict it in a regime it did not test.
+
+## 4. Result (experiment 014, `runs/014/RESULTS.txt`)
+
+No speedup: best cell 1.01x over tuned AdamW and 1.01x over Muon, inside seed noise. ReLU² is already ~12% active at the end of training, so caps ≥ 12% barely bind. Capping at 10% (7.5% active) is neutral; at 5% (4.5% active) it costs 0.94x. Details in `notes/log.md`, 2026-12-26 — 014.
