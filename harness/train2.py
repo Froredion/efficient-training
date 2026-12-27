@@ -17,6 +17,14 @@ Levers (each off by default):
                        --topk-anneal F ramps the kept fraction from 1 down to FRAC over the first F of steps;
                        --topk-ste passes gradients through the zeroed units (Q-Sparse's straight-through estimator)
 
+Stacking levers (016+; each off by default):
+  --muon-wd W          decoupled weight decay on Muon's matrices (p *= 1 - lr*W); --cwd makes it cautious
+                       (decay only coordinates where the update and the weight have the same sign)
+  --muon-mom-warmup N  Muon momentum ramps 0.85 -> 0.95 over the first N steps
+  --qk-gain            learnable per-head scale on the normalized queries (init 1)
+  --softcap C          output logits -> C * tanh(logits / C)
+  --ngram-rows M       hashed bigram table gets M x vocab rows (default 1)
+
     .venv/bin/python harness/train2.py --name base
 """
 import argparse, copy, json, math, os, time
@@ -83,12 +91,18 @@ class Block(nn.Module):
         nn.init.zeros_(self.proj.weight)
         nn.init.zeros_(self.out.weight)
         self.topk, self.topk_ste, self.active = 1.0, False, None  # active: nonzero MLP share at last eval
+        self.qk_gain = None
+
+    def enable_qk_gain(self):
+        self.qk_gain = nn.Parameter(torch.ones(self.heads, 1, 1))
 
     def forward(self, x, cos, sin):
         B, T, C = x.shape
         q, k, v = self.qkv(F.rms_norm(x, (C,))).split(C, dim=2)
         q, k, v = (t.view(B, T, self.heads, C // self.heads).transpose(1, 2) for t in (q, k, v))
         q, k = F.rms_norm(q, (q.size(-1),)), F.rms_norm(k, (k.size(-1),))
+        if self.qk_gain is not None:
+            q = q * self.qk_gain.to(q.dtype)
         q, k = rope(q, cos, sin), rope(k, cos, sin)
         y = F.scaled_dot_product_attention(q, k, v, is_causal=True)
         x = x + self.proj(y.transpose(1, 2).reshape(B, T, C))
@@ -100,9 +114,10 @@ class Block(nn.Module):
 
 
 class GPT(nn.Module):
-    def __init__(self, d, layers, heads, ngram=False):
+    def __init__(self, d, layers, heads, ngram=False, ngram_rows=1, qk_gain=False, softcap=None):
         super().__init__()
-        self.d, self.heads = d, heads
+        self.d, self.heads, self.softcap = d, heads, softcap
+        self.ngram_n = VOCAB * ngram_rows
         self.tok = nn.Embedding(VOCAB, d)
         self.blocks = nn.ModuleList(Block(d, heads) for _ in range(layers))
         self.head = nn.Linear(d, VOCAB, bias=False)
@@ -111,9 +126,11 @@ class GPT(nn.Module):
         for b in self.blocks:
             nn.init.normal_(b.qkv.weight, std=d ** -0.5)
             nn.init.normal_(b.fc.weight, std=d ** -0.5)
+            if qk_gain:
+                b.enable_qk_gain()
         self.ngram = None
         if ngram:  # modded-nanogpt record #62 style bigram hash, zero init, per-layer gates
-            self.ngram = nn.Embedding(VOCAB, d)
+            self.ngram = nn.Embedding(self.ngram_n, d)
             nn.init.zeros_(self.ngram.weight)
             self.ngram_gate = nn.Parameter(torch.full((layers,), 0.1))
 
@@ -134,12 +151,15 @@ class GPT(nn.Module):
         bigram = None
         if self.ngram is not None and group == 1:
             prev = F.pad(idx[:, :-1], (1, 0))
-            bigram = self.ngram((prev * 36313 ^ idx * 27191) % VOCAB)
+            bigram = self.ngram((prev * 36313 ^ idx * 27191) % self.ngram_n)
         for i, b in enumerate(self.blocks):
             if bigram is not None:
                 x = x + self.ngram_gate[i] * bigram
             x = b(x, cos, sin)
-        return self.head(F.rms_norm(x, (self.d,)))
+        logits = self.head(F.rms_norm(x, (self.d,)))
+        if self.softcap:
+            logits = self.softcap * torch.tanh(logits / self.softcap)
+        return logits
 
     def flops_per_position(self, T):
         """Training FLOPs (fwd+bwd) per position: 6 * matmul params + attention (Kaplan-style)."""
@@ -191,8 +211,8 @@ def newton_schulz(G, steps=5):
 
 
 class Muon(torch.optim.Optimizer):
-    def __init__(self, params, lr=0.02, momentum=0.95, wd=0.0):
-        super().__init__(params, dict(lr=lr, momentum=momentum, wd=wd))
+    def __init__(self, params, lr=0.02, momentum=0.95, wd=0.0, cautious=False):
+        super().__init__(params, dict(lr=lr, momentum=momentum, wd=wd, cautious=cautious))
 
     @torch.no_grad()
     def step(self):
@@ -203,7 +223,10 @@ class Muon(torch.optim.Optimizer):
                 buf = self.state[p].setdefault("buf", torch.zeros_like(p))
                 buf.mul_(g["momentum"]).add_(p.grad)
                 upd = newton_schulz(p.grad.add(buf, alpha=g["momentum"]))
-                p.mul_(1 - g["lr"] * g["wd"])
+                if g["wd"] and g["cautious"]:
+                    p.sub_(p * (upd * p > 0), alpha=g["lr"] * g["wd"])
+                elif g["wd"]:
+                    p.mul_(1 - g["lr"] * g["wd"])
                 p.add_(upd, alpha=-g["lr"] * max(1.0, p.size(0) / p.size(1)) ** 0.5)
 
 
@@ -214,7 +237,7 @@ def build_optimizers(model, args):
              if not (p.dim() == 2 and n.startswith("blocks.")) and not n.startswith(("tok", "ngram"))]
     adam = lambda groups: torch.optim.AdamW(groups, betas=(0.9, 0.95), eps=1e-10)
     if args.muon:
-        return [Muon(hidden, lr=args.muon_lr),
+        return [Muon(hidden, lr=args.muon_lr, wd=args.muon_wd, cautious=args.cwd),
                 adam([{"params": embed, "lr": args.embed_lr, "weight_decay": 0.0},
                       {"params": other, "lr": args.lr, "weight_decay": 0.0}])]
     return [adam([{"params": hidden, "lr": args.lr, "weight_decay": args.wd},
@@ -256,6 +279,12 @@ def main():
     p.add_argument("--topk", type=float, default=None, help="kept fraction of MLP activations")
     p.add_argument("--topk-anneal", type=float, default=0.0, help="ramp kept fraction 1 -> topk over this share of steps")
     p.add_argument("--topk-ste", action="store_true")
+    p.add_argument("--muon-wd", type=float, default=0.0)
+    p.add_argument("--cwd", action="store_true", help="cautious Muon weight decay")
+    p.add_argument("--muon-mom-warmup", type=int, default=0)
+    p.add_argument("--qk-gain", action="store_true")
+    p.add_argument("--softcap", type=float, default=None)
+    p.add_argument("--ngram-rows", type=int, default=1)
     p.add_argument("--eval-every", type=int, default=100)
     p.add_argument("--eval-batches", type=int, default=20)
     p.add_argument("--seed", type=int, default=0)
@@ -278,7 +307,8 @@ def main():
     heads = max(1, args.d // 64)
 
     grow_step = int(args.steps * args.grow) if args.grow else 0
-    model = GPT(args.d, args.layers // 2 if grow_step else args.layers, heads, args.ngram).to(device)
+    model = GPT(args.d, args.layers // 2 if grow_step else args.layers, heads, args.ngram,
+                args.ngram_rows, args.qk_gain, args.softcap).to(device)
     opts = build_optimizers(model, args)
     tst_s, tst_steps = 1, 0
     if args.tst:
@@ -338,6 +368,8 @@ def main():
             for g in o.param_groups:
                 g.setdefault("base_lr", g["lr"])
                 g["lr"] = g["base_lr"] * m
+                if args.muon_mom_warmup and "momentum" in g:
+                    g["momentum"] = 0.85 + 0.10 * min(1.0, step / args.muon_mom_warmup)
 
         if args.topk is not None:
             anneal = int(args.steps * args.topk_anneal)

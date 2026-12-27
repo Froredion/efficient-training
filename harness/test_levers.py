@@ -6,7 +6,7 @@ import torch
 import torch.nn.functional as F
 from torch.utils.flop_counter import FlopCounterMode
 
-from train2 import GPT, VOCAB, Loader, grow, seq_len, topk_act, tst_loss
+from train2 import GPT, VOCAB, Loader, Muon, grow, seq_len, topk_act, tst_loss
 
 torch.manual_seed(0)
 D, L, H = 64, 4, 2
@@ -105,6 +105,42 @@ def test_topk_model_logs_active_share():
         b.topk = 0.1
     m(torch.randint(0, VOCAB, (2, 8)))
     assert all(0 < b.active <= round(0.1 * 4 * D) / (4 * D) + 1e-6 for b in m.blocks)
+
+
+def test_stacking_flags_off_keep_the_baseline_model():
+    torch.manual_seed(1); a = GPT(D, L, H, ngram=True)
+    torch.manual_seed(1); b = GPT(D, L, H, ngram=True, ngram_rows=1, qk_gain=False, softcap=None)
+    assert [n for n, _ in a.named_parameters()] == [n for n, _ in b.named_parameters()]
+    x = torch.randint(0, VOCAB, (2, 8))
+    assert torch.equal(a.eval()(x), b.eval()(x))
+
+
+def test_softcap_bounds_logits():
+    m = GPT(D, L, H, softcap=5.0).eval()
+    with torch.no_grad():
+        m.head.weight.mul_(1e3)
+    assert m(torch.randint(0, VOCAB, (2, 8))).abs().max() <= 5.0
+
+
+def test_qk_gain_and_ngram_rows_shapes():
+    m = GPT(D, L, H, ngram=True, ngram_rows=4, qk_gain=True)
+    assert m.ngram.weight.shape[0] == 4 * VOCAB
+    assert all(b.qk_gain.shape == (H, 1, 1) for b in m.blocks)
+    m(torch.randint(0, VOCAB, (2, 8))).sum().backward()
+    assert all(b.qk_gain.grad is not None for b in m.blocks)
+
+
+def test_cautious_wd_decays_only_aligned_coordinates():
+    torch.manual_seed(0)
+    w = torch.nn.Parameter(torch.randn(8, 8)); w0 = w.detach().clone()
+    w.grad = torch.randn(8, 8)
+    Muon([w], lr=0.1, momentum=0.0, wd=0.5, cautious=True).step()
+    from train2 import newton_schulz
+    upd = newton_schulz(w.grad.clone())
+    plain = w0 - 0.1 * upd
+    aligned = (upd * w0) > 0
+    want = torch.where(aligned, plain - 0.05 * w0, plain)
+    assert torch.allclose(w.detach(), want, atol=1e-5)
 
 
 if __name__ == "__main__":
