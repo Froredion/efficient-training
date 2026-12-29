@@ -188,3 +188,52 @@ Two more seeds per cell at its tuned LR (AdamW baseline already had 3). Final lo
 - **actual/expected = 1.06** (seed bootstrap 95% CI 1.04–1.09). The interaction is real but small: tst does nothing alone and adds ~6% on top of Muon. The single-seed +9% was partly seed luck; seed 0 of muon+tst was its best seed (LR picked on it).
 - Bootstrap over 3 seeds understates uncertainty; treat the lower bound loosely.
 - The 2000-problem RELEX rescoring (013b) never ran the first time (no output, cause unknown, likely memory pressure from concurrent 014 runs). Relaunched 2026-12-26 15:30; log in `runs/013/rescore.log`.
+
+## 2026-12-29 — 015: Muon, tst and Muon × tst against model size
+
+Widths 256 / 384 / 576 at 6 layers (4.7M / 10.6M / 23.9M non-embedding params), ~4.7 tokens/param each, every cell tuned per size, 3 seeds per cell. d=384 reuses 010/012/013. Script `experiments/015-scaling.sh`, analysis `harness/analyze_015.py`.
+
+Best LRs: AdamW 2.25e-3 / 7.5e-4 / 5e-4; Muon 0.005 at all three; Muon+tst 0.005 / 0.01 / 0.01.
+
+| size | muon | tst | muon+tst | actual/expected | 95% CI (seed bootstrap) |
+|---|---|---|---|---|---|
+| d=256, 4.7M | 1.57x | 0.89x | 1.57x | 1.12 | 1.09–1.14 |
+| d=384, 10.6M | 1.39x | 0.99x | 1.47x | 1.06 | 1.04–1.09 |
+| d=576, 23.9M | 1.35x | 1.15x | 1.39x | 0.90 | 0.84–1.00 |
+
+- **Muon holds across a 5x size range**, shrinking slowly: 1.57x → 1.39x → 1.35x. That matches the published direction (Wen et al. 2025: 1.4x at 130M → 1.1x at 1.2B).
+- **The Muon × tst interaction shrinks with size and is gone by d=576** (1.12 → 1.06 → 0.90). At d=576 tst helps AdamW on its own (1.15x) but adds almost nothing on top of Muon (1.39x vs 1.35x). The stack's gain at d=576 is essentially Muon.
+- d=256 AdamW seeds are noisy (4.151 / 4.176 / 4.214, sd 0.03), so the d=256 numbers are the least precise.
+- **Bug fixed 2026-12-29:** the first version of `analyze_015.py` swapped loss and FLOPs for the 0.5x/2x baseline points at d=256/576, and reported Muon as 1.04x / 1.02x there. Numbers above are from the fixed script.
+
+## 2026-12-29 — 016: stacking batch 1 on Muon+tst (d=384)
+
+Six cheap levers from `notes/frontier/stacking-inventory.md` on the stack (Muon 0.01 + tst, 3.7259 ± 0.0063 over 3 seeds, 1.47x). One seed each; seed sd 0.006, so anything under ~0.013 nats is noise. Script `experiments/016-stack-batch1.sh`, analysis `harness/analyze_016.py`.
+
+| cell | loss | vs AdamW | on stack | params |
+|---|---|---|---|---|
+| bigram table 16x vocab rows | 3.6818 | 1.77x | 1.21x | 67.2M |
+| bigram table 4x | 3.6958 | 1.67x | 1.14x | 29.5M |
+| bigram table 1x | 3.7182 | 1.52x | 1.03x | 20.1M |
+| Muon wd 0.0025 | 3.7188 | 1.51x | 1.03x | 16.9M |
+| momentum warmup 300 / QK gain / Muon wd 6.25e-4 / cautious wd / softcap 30 | 3.725–3.728 | 1.46–1.47x | 0.99–1.01x | 16.9M |
+| softcap 15 | 3.7367 | 1.40x | 0.96x | 16.9M |
+| Muon wd 0.04 | 3.7669 | 1.23x | 0.84x | 16.9M |
+
+- **Only the bigram table size matters**, and it grows with rows (1x → 4x → 16x: 1.03x → 1.14x → 1.21x). The 8k-row table that 007 called ~1.0x was collision-limited, as the inventory suspected.
+- The speedrun's cheap tweaks (momentum warmup, QK gain, softcap, cautious wd) add nothing measurable here. Muon wd 0.0025 is +0.007 nats, inside noise.
+
+## 2026-12-29 — 017: over-encoding on the stack (d=384)
+
+Hashed 2- and 3-gram input tables, sliced k=4, lazy Adam (`--oe ROWS,3,4`; arXiv 2501.16975), on the stack. Script `experiments/017-over-encoding.sh`, analysis `harness/analyze_018.py`.
+
+| cell | seeds | loss | vs AdamW | on stack | table params |
+|---|---|---|---|---|---|
+| stack (Muon+tst) | 3 | 3.7259 ± 0.0063 | 1.47x | 1.00x | 0 |
+| + oe 65,536 rows | 1 | 3.6715 | 1.84x | 1.25x | 25M |
+| **+ oe 262,144 rows** | 3 | **3.6523 ± 0.0043** | **2.00x** | **1.36x** (CI 1.32–1.40) | 101M |
+
+- **Passes both bars** (≥1.05x on the stack with 3 seeds; beats 016's best bigram cell, 1.21x with fewer params than over-encoding's 101M at 67M, so part of the margin is size). **First stack to reach 2x over tuned AdamW.**
+- 4x more rows gives +0.019 nats (≈0.032 per 10x rows), close to the paper's 0.0256 per 10x, and it has not saturated. Bigger tables are capped by Mac memory (256k rows ≈ 1.2 GB).
+- **Caveat: FLOPs-only accounting.** The tables are 6x the model's 17M params and cost no FLOPs, but they cost memory and optimizer bandwidth. A parameter-aware scoreboard is still owed.
+- Next: 018 runs the same table at d=256 and d=576 to see whether the gain holds with size.

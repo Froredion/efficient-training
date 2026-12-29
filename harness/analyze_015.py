@@ -41,7 +41,7 @@ def cells_015(d):
             out[c] = [r for r in runs if r]
     if "adamw" not in out:
         return None, None
-    pts = {f: l for f, l in (fin(R / "015" / f"{pre}-base-{b}.jsonl") or (None, None)
+    pts = {f: l for l, f in (fin(R / "015" / f"{pre}-base-{b}.jsonl") or (None, None)
                              for b in ("0.5x", "2x")) if f}
     pts[out["adamw"][0][1]] = st.mean(x[0] for x in out["adamw"])
     return sorted(pts.items()), out
