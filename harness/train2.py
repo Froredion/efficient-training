@@ -95,25 +95,40 @@ class Block(nn.Module):
         nn.init.zeros_(self.out.weight)
         self.topk, self.topk_ste, self.active = 1.0, False, None  # active: nonzero MLP share at last eval
         self.qk_gain = None
+        self.vlam = None   # value residual: v <- lam*v + (1-lam)*v1 (layers after the first)
+        self.pko = False   # partial RoPE (first half of head dims) + keys shifted +1 on the static half
+
+    def enable_value_res(self):
+        self.vlam = nn.Parameter(torch.tensor(0.5))
 
     def enable_qk_gain(self):
         self.qk_gain = nn.Parameter(torch.ones(self.heads, 1, 1))
 
-    def forward(self, x, cos, sin):
+    def forward(self, x, cos, sin, v1=None):
         B, T, C = x.shape
         q, k, v = self.qkv(F.rms_norm(x, (C,))).split(C, dim=2)
         q, k, v = (t.view(B, T, self.heads, C // self.heads).transpose(1, 2) for t in (q, k, v))
+        if self.vlam is not None and v1 is not None:
+            lam = self.vlam.to(v.dtype)
+            v = lam * v + (1 - lam) * v1
+        v_out = v
         q, k = F.rms_norm(q, (q.size(-1),)), F.rms_norm(k, (k.size(-1),))
         if self.qk_gain is not None:
             q = q * self.qk_gain.to(q.dtype)
-        q, k = rope(q, cos, sin), rope(k, cos, sin)
+        if self.pko:
+            r = q.size(-1) // 2
+            q = torch.cat((rope(q[..., :r], cos, sin), q[..., r:]), -1)
+            ks = F.pad(k[..., r:], (0, 0, 1, 0))[:, :, :-1]  # key at t carries static dims of t-1
+            k = torch.cat((rope(k[..., :r], cos, sin), ks), -1)
+        else:
+            q, k = rope(q, cos, sin), rope(k, cos, sin)
         y = F.scaled_dot_product_attention(q, k, v, is_causal=True)
         x = x + self.proj(y.transpose(1, 2).reshape(B, T, C))
         h = F.relu(self.fc(F.rms_norm(x, (C,)))).square()
         h = topk_act(h, self.topk, self.topk_ste)
         if not self.training:
             self.active = (h > 0).float().mean().item()
-        return x + self.out(h)
+        return x + self.out(h), v_out
 
 
 class OverEncoder(nn.Module):
@@ -184,9 +199,10 @@ class OverEncoder(nn.Module):
 
 
 class GPT(nn.Module):
-    def __init__(self, d, layers, heads, ngram=False, ngram_rows=1, qk_gain=False, softcap=None, oe=None):
+    def __init__(self, d, layers, heads, ngram=False, ngram_rows=1, qk_gain=False, softcap=None, oe=None,
+                 value_res=False, pko=False, x0_shortcut=False):
         super().__init__()
-        self.d, self.heads, self.softcap = d, heads, softcap
+        self.d, self.heads, self.softcap, self.pko = d, heads, softcap, pko
         self.ngram_n = VOCAB * ngram_rows
         self.tok = nn.Embedding(VOCAB, d)
         self.oe = OverEncoder(d, *oe) if oe else None
@@ -199,6 +215,11 @@ class GPT(nn.Module):
             nn.init.normal_(b.fc.weight, std=d ** -0.5)
             if qk_gain:
                 b.enable_qk_gain()
+            b.pko = pko
+        for b in list(self.blocks)[1:]:
+            if value_res:
+                b.enable_value_res()
+        self.x0_lam = nn.Parameter(torch.tensor([[1.0, 0.0]] * layers)) if x0_shortcut else None
         self.ngram = None
         if ngram:  # modded-nanogpt record #62 style bigram hash, zero init, per-layer gates
             self.ngram = nn.Embedding(self.ngram_n, d)
@@ -206,7 +227,7 @@ class GPT(nn.Module):
             self.ngram_gate = nn.Parameter(torch.full((layers,), 0.1))
 
     def rope_cache(self, T, device):
-        hd = self.d // self.heads
+        hd = self.d // self.heads // (2 if self.pko else 1)
         inv = 1.0 / (10000 ** (torch.arange(0, hd, 2, device=device).float() / hd))
         f = torch.outer(torch.arange(T, device=device).float(), inv)
         return f.cos(), f.sin()
@@ -225,10 +246,16 @@ class GPT(nn.Module):
         if self.ngram is not None and group == 1:
             prev = F.pad(idx[:, :-1], (1, 0))
             bigram = self.ngram((prev * 36313 ^ idx * 27191) % self.ngram_n)
+        x0, v1 = x, None
         for i, b in enumerate(self.blocks):
+            if self.x0_lam is not None:
+                lam = self.x0_lam[i].to(x.dtype)
+                x = lam[0] * x + lam[1] * x0
             if bigram is not None:
                 x = x + self.ngram_gate[i] * bigram
-            x = b(x, cos, sin)
+            x, v = b(x, cos, sin, v1)
+            if v1 is None:
+                v1 = v
         logits = self.head(F.rms_norm(x, (self.d,)))
         if self.softcap:
             logits = self.softcap * torch.tanh(logits / self.softcap)
@@ -237,7 +264,7 @@ class GPT(nn.Module):
     def flops_per_position(self, T):
         """Training FLOPs (fwd+bwd) per position: 6 * matmul params + attention (Kaplan-style)."""
         n = sum(p.numel() for name, p in self.named_parameters()
-                if p.dim() == 2 and not name.startswith(("tok", "ngram")))
+                if p.dim() == 2 and not name.startswith(("tok", "ngram", "x0_lam")))
         return 6 * n + 12 * len(self.blocks) * self.d * T
 
 
@@ -249,6 +276,8 @@ def grow(small, layers):
     if small.ngram is not None:
         g = small.ngram_gate.data
         big.ngram_gate = nn.Parameter(torch.stack([g[i % k] for i in range(layers)]))
+    if small.x0_lam is not None:
+        big.x0_lam = nn.Parameter(torch.stack([small.x0_lam.data[i % k] for i in range(layers)]))
     return big
 
 
@@ -284,8 +313,9 @@ def newton_schulz(G, steps=5):
 
 
 class Muon(torch.optim.Optimizer):
-    def __init__(self, params, lr=0.02, momentum=0.95, wd=0.0, cautious=False):
-        super().__init__(params, dict(lr=lr, momentum=momentum, wd=wd, cautious=cautious))
+    def __init__(self, params, lr=0.02, momentum=0.95, wd=0.0, cautious=False, normuon=False, beta2=0.95):
+        super().__init__(params, dict(lr=lr, momentum=momentum, wd=wd, cautious=cautious,
+                                      normuon=normuon, beta2=beta2))
 
     @torch.no_grad()
     def step(self):
@@ -296,6 +326,11 @@ class Muon(torch.optim.Optimizer):
                 buf = self.state[p].setdefault("buf", torch.zeros_like(p))
                 buf.mul_(g["momentum"]).add_(p.grad)
                 upd = newton_schulz(p.grad.add(buf, alpha=g["momentum"]))
+                if g["normuon"]:  # NorMuon: per-row (output neuron) second moment, same Frobenius norm
+                    vr = self.state[p].setdefault("vrow", torch.zeros(p.size(0), 1, device=p.device))
+                    vr.mul_(g["beta2"]).add_(upd.square().mean(1, keepdim=True), alpha=1 - g["beta2"])
+                    n = upd / (vr.sqrt() + 1e-8)
+                    upd = n * (upd.norm() / (n.norm() + 1e-12))
                 if g["wd"] and g["cautious"]:
                     p.sub_(p * (upd * p > 0), alpha=g["lr"] * g["wd"])
                 elif g["wd"]:
@@ -310,7 +345,7 @@ def build_optimizers(model, args):
              if not (p.dim() == 2 and n.startswith("blocks.")) and not n.startswith(("tok", "ngram"))]
     adam = lambda groups: torch.optim.AdamW(groups, betas=(0.9, 0.95), eps=1e-10)
     if args.muon:
-        return [Muon(hidden, lr=args.muon_lr, wd=args.muon_wd, cautious=args.cwd),
+        return [Muon(hidden, lr=args.muon_lr, wd=args.muon_wd, cautious=args.cwd, normuon=args.normuon),
                 adam([{"params": embed, "lr": args.embed_lr, "weight_decay": 0.0},
                       {"params": other, "lr": args.lr, "weight_decay": 0.0}])]
     return [adam([{"params": hidden, "lr": args.lr, "weight_decay": args.wd},
@@ -359,6 +394,10 @@ def main():
     p.add_argument("--qk-gain", action="store_true")
     p.add_argument("--softcap", type=float, default=None)
     p.add_argument("--ngram-rows", type=int, default=1)
+    p.add_argument("--value-res", action="store_true", help="value residual from layer 1, learnable lambda")
+    p.add_argument("--pko", action="store_true", help="partial RoPE (half the head dims) + partial key offset")
+    p.add_argument("--x0-shortcut", action="store_true", help="x <- a*x + b*x0 before each block (a=1, b=0 init)")
+    p.add_argument("--normuon", action="store_true", help="NorMuon per-row normalization after Newton-Schulz")
     p.add_argument("--eval-every", type=int, default=100)
     p.add_argument("--eval-batches", type=int, default=20)
     p.add_argument("--seed", type=int, default=0)
@@ -383,7 +422,8 @@ def main():
     grow_step = int(args.steps * args.grow) if args.grow else 0
     oe = tuple(int(float(v)) for v in args.oe.split(",")) if args.oe else None
     model = GPT(args.d, args.layers // 2 if grow_step else args.layers, heads, args.ngram,
-                args.ngram_rows, args.qk_gain, args.softcap, oe).to(device)
+                args.ngram_rows, args.qk_gain, args.softcap, oe, args.value_res, args.pko,
+                args.x0_shortcut).to(device)
     opts = build_optimizers(model, args)
     tst_s, tst_steps = 1, 0
     if args.tst:

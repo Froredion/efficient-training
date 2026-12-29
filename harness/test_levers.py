@@ -183,6 +183,69 @@ def test_oe_lazy_adam_matches_dense_adam_on_touched_rows():
     assert torch.equal(oe.table0[rest], table0[rest]), "untouched rows unchanged"
 
 
+def test_x0_shortcut_is_noop_at_init():
+    torch.manual_seed(3); a = GPT(D, L, H).eval()
+    torch.manual_seed(3); b = GPT(D, L, H, x0_shortcut=True).eval()
+    x = torch.randint(0, VOCAB, (2, 10))
+    assert torch.allclose(a(x), b(x), atol=1e-6)
+    assert b.flops_per_position(16) == a.flops_per_position(16), "x0 lambdas are not matmuls"
+
+
+def causal_ok(m):
+    x = torch.randint(0, VOCAB, (2, 10))
+    x2 = x.clone(); x2[:, 6] = (x2[:, 6] + 1) % VOCAB
+    o, o2 = m(x), m(x2)
+    return torch.allclose(o[:, :6], o2[:, :6], atol=1e-5) and not torch.allclose(o[:, 6:], o2[:, 6:])
+
+
+def test_value_res_pko_x0_are_causal():
+    for kw in (dict(value_res=True), dict(pko=True), dict(x0_shortcut=True),
+               dict(value_res=True, pko=True, x0_shortcut=True)):
+        m = GPT(D, L, H, **kw).eval()
+        for b in m.blocks:
+            torch.nn.init.normal_(b.proj.weight, std=0.1); torch.nn.init.normal_(b.out.weight, std=0.1)
+        assert causal_ok(m), kw
+    m = GPT(D, L, H, value_res=True)
+    assert m.blocks[0].vlam is None and all(b.vlam is not None for b in m.blocks[1:])
+
+
+def test_pko_key_offset_brute_force():
+    """With pko, the static half of each key at t equals the plain (normed) key's static half at t-1."""
+    m = GPT(D, 1, H, pko=True).eval()
+    blk = m.blocks[0]
+    x = torch.randn(1, 7, D)
+    captured = {}
+    orig = F.scaled_dot_product_attention
+    def spy(q, k, v, is_causal):
+        captured["k"] = k
+        return orig(q, k, v, is_causal=is_causal)
+    F.scaled_dot_product_attention = spy
+    try:
+        cos, sin = m.rope_cache(7, "cpu")
+        blk(x, cos, sin)
+    finally:
+        F.scaled_dot_product_attention = orig
+    k = blk.qkv(F.rms_norm(x, (D,))).split(D, 2)[1].view(1, 7, H, D // H).transpose(1, 2)
+    k = F.rms_norm(k, (k.size(-1),))
+    r = k.size(-1) // 2
+    got = captured["k"][..., r:]
+    assert torch.allclose(got[:, :, 1:], k[:, :, :-1, r:], atol=1e-6)
+    assert torch.equal(got[:, :, 0], torch.zeros_like(got[:, :, 0]))
+
+
+def test_normuon_keeps_norm_and_balances_rows():
+    torch.manual_seed(0)
+    w = torch.nn.Parameter(torch.zeros(8, 16))
+    g = torch.randn(8, 16) * torch.linspace(0.1, 3, 8)[:, None]
+    ref = torch.nn.Parameter(torch.zeros(8, 16))
+    a, b = Muon([w], lr=1.0, normuon=True, beta2=0.0), Muon([ref], lr=1.0)
+    w.grad, ref.grad = g.clone(), g.clone()
+    a.step(); b.step()
+    assert abs(w.norm().item() - ref.norm().item()) < 1e-3 * ref.norm().item()
+    rows = w.detach().square().mean(1)
+    assert rows.max() / rows.min() < 1.01, "beta2=0: every row ends with the same RMS"
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
