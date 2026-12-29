@@ -237,3 +237,17 @@ Hashed 2- and 3-gram input tables, sliced k=4, lazy Adam (`--oe ROWS,3,4`; arXiv
 - 4x more rows gives +0.019 nats (≈0.032 per 10x rows), close to the paper's 0.0256 per 10x, and it has not saturated. Bigger tables are capped by Mac memory (256k rows ≈ 1.2 GB).
 - **Caveat: FLOPs-only accounting.** The tables are 6x the model's 17M params and cost no FLOPs, but they cost memory and optimizer bandwidth. A parameter-aware scoreboard is still owed.
 - Next: 018 runs the same table at d=256 and d=576 to see whether the gain holds with size.
+
+## 2026-12-29 — 018: over-encoding against model size
+
+Same table as 017 (`--oe 262144,3,4`) on each size's tuned stack from 015, 3 seeds per cell. Script `experiments/018-oe-scaling.sh`, analysis `harness/analyze_018.py`.
+
+| size | stack loss | + oe loss | stack vs AdamW | + oe vs AdamW | oe on stack (95% CI) | table params |
+|---|---|---|---|---|---|---|
+| d=256, 4.7M | 4.0363 | 3.9592 | 1.57x | 2.00x | 1.27x (1.25–1.29) | 67M |
+| d=384, 10.6M | 3.7259 | 3.6523 | 1.47x | 2.00x | 1.36x (1.32–1.40) | 101M |
+| d=576, 23.9M | 3.4725 | 3.4190 | 1.39x | 1.86x | 1.34x (1.30–1.37) | 151M |
+
+- **Over-encoding's gain holds with size** (1.27x → 1.36x → 1.34x, no downward trend over 5x params). The full stack slips only through Muon: 2.00x → 2.00x → 1.86x.
+- Table rows are fixed at 262k while the model grows; the paper's law says more rows keep paying, so the d=576 cell is if anything under-provisioned.
+- Same caveat as 017: FLOPs-only scoreboard; the tables are 6–14x the model's own params.
