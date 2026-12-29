@@ -251,3 +251,20 @@ Same table as 017 (`--oe 262144,3,4`) on each size's tuned stack from 015, 3 see
 - **Over-encoding's gain holds with size** (1.27x → 1.36x → 1.34x, no downward trend over 5x params). The full stack slips only through Muon: 2.00x → 2.00x → 1.86x.
 - Table rows are fixed at 262k while the model grows; the paper's law says more rows keep paying, so the d=576 cell is if anything under-provisioned.
 - Same caveat as 017: FLOPs-only scoreboard; the tables are 6–14x the model's own params.
+
+## 2026-12-30 — 019: stacking batch 2 on Muon+tst+over-encoding (d=384)
+
+Four levers from the inventory, new in `train2.py` (flags off by default; tests in `harness/test_levers.py`), on the 017 stack (3.6523 ± 0.0052, 2.00x). Cells ≥ 0.011 nats better than the stack got seeds 1 and 2. Script `experiments/019-stack-batch2.sh`, analysis `harness/analyze_019.py`.
+
+| cell | seeds | loss | vs AdamW | on stack |
+|---|---|---|---|---|
+| **all four together** | 3 | **3.5875 ± 0.0058** | **2.65x** | **1.33x** |
+| value residual (`--value-res`, layer-1 V mixed in by learnable λ) | 3 | 3.6176 ± 0.0031 | 2.32x | 1.16x |
+| NorMuon (`--normuon`) | 3 | 3.6425 ± 0.0024 | 2.08x | 1.04x |
+| x₀ shortcut (`--x0-shortcut`) | 1 | 3.6446 | 2.06x | 1.03x |
+| partial RoPE + key offset (`--pko`) | 1 | 3.6586 | 1.94x | 0.97x |
+
+- **The value residual passes clearly** (−0.035 nats, ~7 seed sd), close to the speedrun's fixed-step ~1.15x.
+- **The four together beat the product of their parts** (1.33x vs ~1.23x expected from the single cells), so at least one of the weak levers (PKO, x₀, NorMuon) helps only alongside another. 020 runs leave-one-out to find which.
+- NorMuon misses the 1.05x bar on its own (1.044x, 3 seeds); its LR was not retuned.
+- Script bug, fixed: `run()` overwrote the loop variable `n`, so seed-2 runs were saved as `*@s1@s2` (renamed to `*@s2` after checking their config seed = 2).
