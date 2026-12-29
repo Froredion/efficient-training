@@ -268,3 +268,17 @@ Four levers from the inventory, new in `train2.py` (flags off by default; tests 
 - **The four together beat the product of their parts** (1.33x vs ~1.23x expected from the single cells), so at least one of the weak levers (PKO, x₀, NorMuon) helps only alongside another. 020 runs leave-one-out to find which.
 - NorMuon misses the 1.05x bar on its own (1.044x, 3 seeds); its LR was not retuned.
 - Script bug, fixed: `run()` overwrote the loop variable `n`, so seed-2 runs were saved as `*@s1@s2` (renamed to `*@s2` after checking their config seed = 2).
+
+## 2026-12-30 — 020A: leave-one-out of 019's four levers (d=384)
+
+All four = 3.5875 ± 0.0058 (3 seeds). Remove one at a time, 1 seed each (`experiments/020-batch2-loo-scaling.sh`, `harness/analyze_020.py`).
+
+| removed | loss | Δ vs all four | on oe stack | the lever alone (019) |
+|---|---|---|---|---|
+| value residual | 3.6375 | +0.050 | 1.07x | −0.035 |
+| x₀ shortcut | 3.6010 | +0.014 | 1.25x | −0.008 |
+| PKO | 3.5959 | +0.008 | 1.28x | +0.006 |
+| NorMuon | 3.5931 | +0.006 | 1.30x | −0.010 |
+
+- **The value residual carries the stack, and it is worth more in company** (0.050 when removed vs 0.035 added alone). The x₀ shortcut is the same (0.014 vs 0.008). Both route early-layer signals (layer-1 values, the input embedding) forward, which is the likely source of the super-multiplicative effect.
+- PKO and NorMuon are each within ~1 seed sd of zero in the stack. Keep them only if seeds confirm; otherwise the lean stack is Muon+tst+oe+vres+x0.
