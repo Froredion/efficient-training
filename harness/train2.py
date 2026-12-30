@@ -104,10 +104,12 @@ class Block(nn.Module):
     def enable_qk_gain(self):
         self.qk_gain = nn.Parameter(torch.ones(self.heads, 1, 1))
 
-    def forward(self, x, cos, sin, v1=None):
+    def forward(self, x, cos, sin, v1=None, ve=None):
         B, T, C = x.shape
         q, k, v = self.qkv(F.rms_norm(x, (C,))).split(C, dim=2)
         q, k, v = (t.view(B, T, self.heads, C // self.heads).transpose(1, 2) for t in (q, k, v))
+        if ve is not None:  # value embedding: token-indexed table added to V
+            v = v + ve.view(B, T, self.heads, C // self.heads).transpose(1, 2)
         if self.vlam is not None and v1 is not None:
             lam = self.vlam.to(v.dtype)
             v = lam * v + (1 - lam) * v1
@@ -200,7 +202,7 @@ class OverEncoder(nn.Module):
 
 class GPT(nn.Module):
     def __init__(self, d, layers, heads, ngram=False, ngram_rows=1, qk_gain=False, softcap=None, oe=None,
-                 value_res=False, pko=False, x0_shortcut=False):
+                 value_res=False, pko=False, x0_shortcut=False, ve=0, unet=False):
         super().__init__()
         self.d, self.heads, self.softcap, self.pko = d, heads, softcap, pko
         self.ngram_n = VOCAB * ngram_rows
@@ -220,6 +222,18 @@ class GPT(nn.Module):
             if value_res:
                 b.enable_value_res()
         self.x0_lam = nn.Parameter(torch.tensor([[1.0, 0.0]] * layers)) if x0_shortcut else None
+        # value embeddings, U-net patterned: table j feeds layer j and layer layers-1-j
+        self.ve = nn.ModuleList(nn.Embedding(VOCAB, d) for _ in range(ve)) if ve else None
+        if ve:
+            for e in self.ve:
+                nn.init.normal_(e.weight, std=0.02)
+            self.ve_lam = nn.Parameter(torch.full((layers,), 0.5))
+        self.ve_of = {}
+        for j in range(ve):
+            self.ve_of[j] = j
+            self.ve_of[layers - 1 - j] = j
+        # U-net skips: output of block i (i < layers//2) is added, gated, before block layers-1-i
+        self.skip_w = nn.Parameter(torch.zeros(layers // 2)) if unet else None
         self.ngram = None
         if ngram:  # modded-nanogpt record #62 style bigram hash, zero init, per-layer gates
             self.ngram = nn.Embedding(self.ngram_n, d)
@@ -246,16 +260,28 @@ class GPT(nn.Module):
         if self.ngram is not None and group == 1:
             prev = F.pad(idx[:, :-1], (1, 0))
             bigram = self.ngram((prev * 36313 ^ idx * 27191) % self.ngram_n)
-        x0, v1 = x, None
+        ves = None
+        if self.ve is not None:
+            ves = [e(idx) for e in self.ve]
+            if group > 1:
+                ves = [e.view(B, -1, group, self.d).mean(2) for e in ves]
+        x0, v1, skips, L = x, None, [], len(self.blocks)
         for i, b in enumerate(self.blocks):
             if self.x0_lam is not None:
                 lam = self.x0_lam[i].to(x.dtype)
                 x = lam[0] * x + lam[1] * x0
+            if self.skip_w is not None and i >= L - L // 2:
+                x = x + self.skip_w[L - 1 - i].to(x.dtype) * skips[L - 1 - i]
             if bigram is not None:
                 x = x + self.ngram_gate[i] * bigram
-            x, v = b(x, cos, sin, v1)
+            ve = None
+            if ves is not None and i in self.ve_of:
+                ve = self.ve_lam[i].to(x.dtype) * ves[self.ve_of[i]]
+            x, v = b(x, cos, sin, v1, ve)
             if v1 is None:
                 v1 = v
+            if self.skip_w is not None and i < L // 2:
+                skips.append(x)
         logits = self.head(F.rms_norm(x, (self.d,)))
         if self.softcap:
             logits = self.softcap * torch.tanh(logits / self.softcap)
@@ -264,7 +290,7 @@ class GPT(nn.Module):
     def flops_per_position(self, T):
         """Training FLOPs (fwd+bwd) per position: 6 * matmul params + attention (Kaplan-style)."""
         n = sum(p.numel() for name, p in self.named_parameters()
-                if p.dim() == 2 and not name.startswith(("tok", "ngram", "x0_lam")))
+                if p.dim() == 2 and not name.startswith(("tok", "ngram", "x0_lam", "ve.")))
         return 6 * n + 12 * len(self.blocks) * self.d * T
 
 
@@ -340,9 +366,10 @@ class Muon(torch.optim.Optimizer):
 
 def build_optimizers(model, args):
     hidden = [p for n, p in model.named_parameters() if p.dim() == 2 and n.startswith("blocks.")]
-    embed = [model.tok.weight] + ([model.ngram.weight] if model.ngram is not None else [])
+    embed = [model.tok.weight] + ([model.ngram.weight] if model.ngram is not None else []) + (
+        [e.weight for e in model.ve] if model.ve is not None else [])
     other = [p for n, p in model.named_parameters()
-             if not (p.dim() == 2 and n.startswith("blocks.")) and not n.startswith(("tok", "ngram"))]
+             if not (p.dim() == 2 and n.startswith("blocks.")) and not n.startswith(("tok", "ngram", "ve."))]
     adam = lambda groups: torch.optim.AdamW(groups, betas=(0.9, 0.95), eps=1e-10)
     if args.muon:
         return [Muon(hidden, lr=args.muon_lr, wd=args.muon_wd, cautious=args.cwd, normuon=args.normuon),
@@ -398,6 +425,10 @@ def main():
     p.add_argument("--pko", action="store_true", help="partial RoPE (half the head dims) + partial key offset")
     p.add_argument("--x0-shortcut", action="store_true", help="x <- a*x + b*x0 before each block (a=1, b=0 init)")
     p.add_argument("--normuon", action="store_true", help="NorMuon per-row normalization after Newton-Schulz")
+    p.add_argument("--ve", type=int, default=0, help="value-embedding tables (U-net patterned)")
+    p.add_argument("--unet", action="store_true", help="gated U-net skips between mirrored blocks (zero init)")
+    p.add_argument("--tail-avg", type=float, default=0.0, help="evaluate the final model as the uniform "
+                   "average of weights over this last share of steps")
     p.add_argument("--eval-every", type=int, default=100)
     p.add_argument("--eval-batches", type=int, default=20)
     p.add_argument("--seed", type=int, default=0)
@@ -423,7 +454,7 @@ def main():
     oe = tuple(int(float(v)) for v in args.oe.split(",")) if args.oe else None
     model = GPT(args.d, args.layers // 2 if grow_step else args.layers, heads, args.ngram,
                 args.ngram_rows, args.qk_gain, args.softcap, oe, args.value_res, args.pko,
-                args.x0_shortcut).to(device)
+                args.x0_shortcut, args.ve, args.unet).to(device)
     opts = build_optimizers(model, args)
     tst_s, tst_steps = 1, 0
     if args.tst:
@@ -432,6 +463,7 @@ def main():
     seqwarm_steps = int(args.steps * args.seqwarm) if args.seqwarm else 0
     positions = args.batch * args.seq  # positions per step, held constant by every lever
     ema = None
+    tail, tail_n, tail_start = None, 0, int(args.steps * (1 - args.tail_avg)) if args.tail_avg else None
 
     @torch.no_grad()
     def evaluate():
@@ -468,6 +500,8 @@ def main():
             compiled = torch.compile(model) if args.compile else None
         if step == 0:
             compiled = torch.compile(model) if args.compile else None
+        if step == args.steps and tail is not None:
+            ema = [t / tail_n for t in tail]  # final eval uses the tail average
         if step % args.eval_every == 0 or step == args.steps:
             sync(); train_time += time.perf_counter() - t0
             vl, active = evaluate()
@@ -514,6 +548,14 @@ def main():
                 else:
                     for pe, pm in zip(ema, model.parameters()):
                         pe.lerp_(pm, 1 - args.merge)
+        if tail_start is not None and step >= tail_start:
+            with torch.no_grad():
+                if tail is None:
+                    tail = [p.detach().float().clone() for p in model.parameters()]
+                else:
+                    for t, pm in zip(tail, model.parameters()):
+                        t.add_(pm.detach().float())
+                tail_n += 1
         flops += model.flops_per_position(T) * B * T
         tokens += B * T * group
 

@@ -246,6 +246,35 @@ def test_normuon_keeps_norm_and_balances_rows():
     assert rows.max() / rows.min() < 1.01, "beta2=0: every row ends with the same RMS"
 
 
+def test_unet_is_noop_at_init_and_ve_not_flops():
+    torch.manual_seed(4); a = GPT(D, L, H).eval()
+    torch.manual_seed(4); b = GPT(D, L, H, unet=True).eval()
+    x = torch.randint(0, VOCAB, (2, 10))
+    assert torch.allclose(a(x), b(x), atol=1e-6)
+    assert GPT(D, L, H, ve=2).flops_per_position(16) == a.flops_per_position(16), "VE tables are lookups"
+    m = GPT(D, L, H, ve=2)
+    assert m.ve_of == {0: 0, 3: 0, 1: 1, 2: 1}
+
+
+def test_ve_unet_are_causal_and_ve_in_embed_group():
+    import argparse
+    from train2 import build_optimizers
+    for kw in (dict(ve=2), dict(unet=True), dict(ve=2, unet=True, value_res=True, x0_shortcut=True)):
+        m = GPT(D, L, H, **kw).eval()
+        for blk in m.blocks:
+            torch.nn.init.normal_(blk.proj.weight, std=0.1); torch.nn.init.normal_(blk.out.weight, std=0.1)
+        if m.skip_w is not None:
+            torch.nn.init.normal_(m.skip_w, std=0.5)
+        assert causal_ok(m), kw
+    m = GPT(D, L, H, ve=2)
+    args = argparse.Namespace(muon=True, muon_lr=0.01, muon_wd=0.0, cwd=False, normuon=False, embed_lr=0.01, lr=0.003)
+    adam = build_optimizers(m, args)[1]
+    embed_ids = {id(p) for p in adam.param_groups[0]["params"]}
+    assert all(id(e.weight) in embed_ids for e in m.ve)
+    x = torch.randint(0, VOCAB, (2, 12))
+    assert m.eval()(x, group=4).shape == (2, 3, VOCAB)
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
