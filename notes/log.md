@@ -339,3 +339,19 @@ On 019's four-lever stack (3.5875 ± 0.0058, 2.65x) plus `--ve 2`. Script `exper
 - Table doubling keeps paying ~0.010–0.012 nats per 2x rows (262k → 524k → 1M), no sign of saturation at 50M tokens. Wall-clock per run is unchanged (~1,850 s) thanks to lazy updates.
 - **Memory is now the limit:** lazy Adam is 12 bytes × d per row (1M rows ≈ 4.8 GB). 2M rows would need ~9.6 GB. Next (024): row-wise Adagrad for the tables (no first moment, one second-moment scalar per row; ~4 bytes × d per row), checked against Adam at 1M before scaling to 2M/4M.
 - Parameter-aware caveat grows: the tables are now 24x the model's own params.
+
+## 2026-12-31 — 024: row-wise RMSprop for the oe tables; 2M and 4M rows (d=384)
+
+On the four-lever stack + `--ve 2`. New `--oe-opt rowrms`: lazy row-wise RMSprop (no first moment, one second-moment scalar per row, β2 0.95), ~4 bytes per table value instead of lazy Adam's 12. Script `experiments/024-rowrms-tables.sh`, analysis `harness/analyze_024.py`, test in `harness/test_levers.py`.
+
+| table | optimizer | seeds | loss | vs AdamW | on four-lever stack | table memory |
+|---|---|---|---|---|---|---|
+| 1M | lazy Adam (023) | 3 | 3.5621 ± 0.0036 | 2.97x | 1.120x | ~4.8 GB |
+| 1M | rowrms | 1 | 3.5512 | 3.12x | 1.176x | ~1.6 GB |
+| 2M | rowrms | 1 | 3.5486 | 3.16x | 1.190x | ~3.2 GB |
+| **4M** | rowrms | 3 | **3.5405 ± 0.0032** | **3.27x** | **1.234x** | ~6.4 GB |
+
+- **rowrms is better than lazy Adam, not just leaner:** −0.011 nats at 1M rows (1 seed vs 3). Likely cause: with lazy updates a rarely-touched row's Adam momentum is stale, and per-element second moments are noisy on sparse rows. Not separately seeded; the 4M result does not depend on it.
+- **New best: 3.27x vs tuned AdamW at d=384, 3 seeds.** Wall-clock unchanged (~1,850 s per run).
+- The 1M → 2M step (−0.003, single seeds) is smaller than 2M → 4M (−0.008); per-doubling gains are ~0.005–0.01 and noisy at one seed.
+- 8M rows would need ~13 GB in fp32: out of reach on this Mac. The tables are now 1.6B values vs the model's 17M; a parameter/memory-aware scoreboard is overdue.
