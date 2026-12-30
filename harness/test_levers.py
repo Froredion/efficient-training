@@ -275,6 +275,22 @@ def test_ve_unet_are_causal_and_ve_in_embed_group():
     assert m.eval()(x, group=4).shape == (2, 3, VOCAB)
 
 
+def test_oe_rowrms_matches_brute_force_and_saves_memory():
+    torch.manual_seed(2)
+    oe = OverEncoder(D, 50, 2, 1, opt="rowrms").train()
+    assert oe.exp_sq0.shape == (oe.sizes[0], 1) and not hasattr(oe, "exp_avg0")
+    t0 = oe.table0.clone()
+    idx = torch.randint(0, VOCAB, (2, 6))
+    oe(idx).square().sum().backward()
+    g = oe.stash[0][2].grad.clone(); u = oe.stash[0][1]
+    oe.step(1e-2)
+    v = 0.05 * g.square().mean(1, keepdim=True)          # one step: (1 - b2) * mean(g^2)
+    want = t0[u] - 1e-2 * g / ((v / 0.05).sqrt() + 1e-10)  # bias-corrected by 1 - b2^1
+    assert torch.allclose(oe.table0[u], want, atol=1e-6)
+    rest = torch.ones(oe.sizes[0], dtype=torch.bool); rest[u] = False
+    assert torch.equal(oe.table0[rest], t0[rest])
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

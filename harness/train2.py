@@ -140,15 +140,20 @@ class OverEncoder(nn.Module):
     leaf tensors (`leaves`), and `step` updates just those rows (Adam moments of untouched rows are left
     alone, as in TF LazyAdam). Dense gradients over millions of rows made a step ~8x slower."""
 
-    def __init__(self, d, m, n, k):
+    def __init__(self, d, m, n, k, opt="adam"):
+        """opt: "adam" (lazy Adam, 12 bytes per table value) or "rowrms" (lazy row-wise RMSprop: no first
+        moment, one second-moment scalar per row, ~4 bytes per table value)."""
         super().__init__()
-        self.m, self.n, self.k = m, n, k
+        self.m, self.n, self.k, self.opt = m, n, k, opt
         w = d // (k * (n - 1))
         self.sizes = [m + 2 * j for j in range(k * (n - 1))]
         for j, sz in enumerate(self.sizes):
             self.register_buffer(f"table{j}", torch.randn(sz, w) * 0.02)
-            self.register_buffer(f"exp_avg{j}", torch.zeros(sz, w))
-            self.register_buffer(f"exp_sq{j}", torch.zeros(sz, w))
+            if opt == "adam":
+                self.register_buffer(f"exp_avg{j}", torch.zeros(sz, w))
+                self.register_buffer(f"exp_sq{j}", torch.zeros(sz, w))
+            else:
+                self.register_buffer(f"exp_sq{j}", torch.zeros(sz, 1))
         self.projs = nn.ModuleList(nn.Linear(w, d, bias=False) for _ in self.sizes)
         for p in self.projs:
             nn.init.normal_(p.weight, std=w ** -0.5)
@@ -191,6 +196,12 @@ class OverEncoder(nn.Module):
         c1, c2 = 1 - b1 ** self.t, 1 - b2 ** self.t
         for t, u, rows in self.stash:
             if rows.grad is None:
+                continue
+            if self.opt == "rowrms":
+                v = getattr(self, f"exp_sq{t}")
+                vu = v[u].mul_(b2).add_(rows.grad.square().mean(1, keepdim=True), alpha=1 - b2)
+                v[u] = vu
+                getattr(self, f"table{t}")[u] = rows.detach() - lr * rows.grad / ((vu / c2).sqrt() + eps)
                 continue
             m, v = getattr(self, f"exp_avg{t}"), getattr(self, f"exp_sq{t}")
             mu = m[u].mul_(b1).add_(rows.grad, alpha=1 - b1)
@@ -412,6 +423,7 @@ def main():
     p.add_argument("--ngram", action="store_true")
     p.add_argument("--merge", type=float, default=None, help="EMA beta")
     p.add_argument("--oe", default=None, help="M,N,K over-encoding")
+    p.add_argument("--oe-opt", default="adam", choices=("adam", "rowrms"), help="optimizer for the oe tables")
     p.add_argument("--topk", type=float, default=None, help="kept fraction of MLP activations")
     p.add_argument("--topk-anneal", type=float, default=0.0, help="ramp kept fraction 1 -> topk over this share of steps")
     p.add_argument("--topk-ste", action="store_true")
@@ -451,7 +463,7 @@ def main():
     heads = max(1, args.d // 64)
 
     grow_step = int(args.steps * args.grow) if args.grow else 0
-    oe = tuple(int(float(v)) for v in args.oe.split(",")) if args.oe else None
+    oe = tuple(int(float(v)) for v in args.oe.split(",")) + (args.oe_opt,) if args.oe else None
     model = GPT(args.d, args.layers // 2 if grow_step else args.layers, heads, args.ngram,
                 args.ngram_rows, args.qk_gain, args.softcap, oe, args.value_res, args.pko,
                 args.x0_shortcut, args.ve, args.unet).to(device)
