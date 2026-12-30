@@ -282,3 +282,16 @@ All four = 3.5875 ± 0.0058 (3 seeds). Remove one at a time, 1 seed each (`exper
 
 - **The value residual carries the stack, and it is worth more in company** (0.050 when removed vs 0.035 added alone). The x₀ shortcut is the same (0.014 vs 0.008). Both route early-layer signals (layer-1 values, the input embedding) forward, which is the likely source of the super-multiplicative effect.
 - PKO and NorMuon are each within ~1 seed sd of zero in the stack. Keep them only if seeds confirm; otherwise the lean stack is Muon+tst+oe+vres+x0.
+
+## 2026-12-31 — 020B: the four-lever stack against size
+
+Muon+tst+oe + value residual + PKO + x₀ shortcut + NorMuon, each size on its tuned muon-lr (015), 3 seeds.
+
+| size | oe stack | + four levers | oe stack vs AdamW | + four vs AdamW | four on oe stack |
+|---|---|---|---|---|---|
+| d=256, 4.7M | 3.9592 | 3.8626 | 2.00x | **2.74x** | 1.37x |
+| d=384, 10.6M | 3.6523 | 3.5875 | 2.00x | **2.65x** | 1.33x |
+| d=576, 23.9M | 3.4190 | 3.3615 | 1.86x | **2.58x** | 1.39x |
+
+- **The batch-2 gain holds with size** (1.37 → 1.33 → 1.39x, no trend). The full stack slips slowly, 2.74x → 2.58x over 5x params, all from Muon's decline (015).
+- Fitted crudely, the stack loses ~0.1x per doubling of params here. Not a basis for extrapolating to 100M+; the next size step needs the GPU stage.
