@@ -325,3 +325,17 @@ On 019's four-lever stack (3.5875 ± 0.0058, 2.65x). Script `experiments/022-bat
 
 - **No compounding in batch 3:** the three together (1.051x) are barely above value embeddings alone (1.044x), so U-net and tail averaging add ~0 here. Keep value embeddings, drop the other two.
 - **The oe table still pays:** doubling rows gives −0.012 nats, on 017's log-linear trend (~0.03–0.04 per 10x rows). Next: value embeddings + 512k table together, and a 1M-row table (~4.8 GB).
+
+## 2026-12-31 — 023: value embeddings + bigger oe tables (d=384)
+
+On 019's four-lever stack (3.5875 ± 0.0058, 2.65x) plus `--ve 2`. Script `experiments/023-ve-bigtable.sh`, analysis `harness/analyze_023.py`.
+
+| cell | seeds | loss | vs AdamW | on four-lever stack | oe table params |
+|---|---|---|---|---|---|
+| ve + oe 524k rows | 3 | 3.5718 ± 0.0040 | 2.85x | 1.072x | 201M |
+| **ve + oe 1M rows** | 3 | **3.5621 ± 0.0036** | **2.97x** | **1.120x** | 403M |
+
+- **New best: 2.97x vs tuned AdamW.** ve and the bigger table overlap (1.072x together vs 1.044 × 1.056 = 1.10x expected), as the inventory predicted for two token-identity channels.
+- Table doubling keeps paying ~0.010–0.012 nats per 2x rows (262k → 524k → 1M), no sign of saturation at 50M tokens. Wall-clock per run is unchanged (~1,850 s) thanks to lazy updates.
+- **Memory is now the limit:** lazy Adam is 12 bytes × d per row (1M rows ≈ 4.8 GB). 2M rows would need ~9.6 GB. Next (024): row-wise Adagrad for the tables (no first moment, one second-moment scalar per row; ~4 bytes × d per row), checked against Adam at 1M before scaling to 2M/4M.
+- Parameter-aware caveat grows: the tables are now 24x the model's own params.
