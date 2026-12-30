@@ -295,3 +295,21 @@ Muon+tst+oe + value residual + PKO + x₀ shortcut + NorMuon, each size on its t
 
 - **The batch-2 gain holds with size** (1.37 → 1.33 → 1.39x, no trend). The full stack slips slowly, 2.74x → 2.58x over 5x params, all from Muon's decline (015).
 - Fitted crudely, the stack loses ~0.1x per doubling of params here. Not a basis for extrapolating to 100M+; the next size step needs the GPU stage.
+
+## 2026-12-31 — 021: stacking batch 3 on the four-lever stack (d=384)
+
+On 019's four-lever stack (3.5875 ± 0.0058, 2.65x). Script `experiments/021-stack-batch3.sh`, analysis `harness/analyze_021.py`. New flags in `train2.py`: `--ve N` (value-embedding tables, U-net patterned: table j feeds layers j and L−1−j, embedding LR, not counted as FLOPs), `--unet` (gated skips between mirrored blocks, zero init), `--tail-avg F` (final eval uses the uniform weight average over the last F of steps; parameters only, the oe tables stay final).
+
+| cell | seeds | loss | vs AdamW | on stack |
+|---|---|---|---|---|
+| value embeddings ×2 | 3 | 3.5779 ± 0.0047 | 2.77x | 1.044x |
+| tail average, last 10% | 1 | 3.5800 | 2.74x | 1.034x |
+| U-net skips | 1 | 3.5806 | 2.74x | 1.031x |
+| tail average, last 5% | 1 | 3.5826 | 2.71x | 1.022x |
+| Muon LR 0.005 | 1 | 3.5872 | 2.66x | 1.00x |
+| Muon LR 0.02 | 1 | 3.5881 | 2.65x | 1.00x |
+
+- Nothing clears 1.05x alone. Value embeddings are a real but small 1.04x (3 seeds); U-net and tail averaging are 1.02–1.03x, inside single-seed noise.
+- **Muon LR 0.01 is still optimal** on the current stack, so the earlier cells were not held back by a stale LR.
+- The run() name-clobbering bug recurred (the loop variable was renamed to the one run() used); seed 2 was saved as `ve2@s1@s2` and renamed after checking its config. run() in 019–021 now uses `_rn`.
+- Next (022): the three small ones together, since batch 2 showed weak levers compounding; and a 512k-row oe table.

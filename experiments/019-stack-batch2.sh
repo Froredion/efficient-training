@@ -16,7 +16,7 @@ OUT=runs/019
 mkdir -p $OUT
 C="--d 384 --layers 6 --seq 256 --batch 16 --eval-every 1000 --vocab 8192 --data-dir /Volumes/KINGSTON/caches/finewebedu-bpe8k --steps 12200 --out $OUT"
 S="--muon --muon-lr 0.01 --tst 4,0.25 --oe 262144,3,4"
-run() { nm=$1; shift; [ -f "$OUT/$nm.jsonl" ] && grep -q summary "$OUT/$nm.jsonl" || $PY harness/train2.py --name "$nm" $C $S "$@"; }
+run() { _rn=$1; shift; [ -f "$OUT/$_rn.jsonl" ] && grep -q summary "$OUT/$_rn.jsonl" || $PY harness/train2.py --name "$_rn" $C $S "$@"; }
 loss() { grep -h summary "$OUT/$1.jsonl" | sed 's/.*"final_val_loss": \([0-9.]*\).*/\1/'; }
 
 run vres --value-res

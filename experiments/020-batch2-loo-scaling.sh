@@ -11,7 +11,7 @@ PY=.venv/bin/python
 OUT=runs/020
 mkdir -p $OUT
 DATA="--layers 6 --seq 256 --batch 16 --eval-every 1000 --vocab 8192 --data-dir /Volumes/KINGSTON/caches/finewebedu-bpe8k --out $OUT"
-run() { nm=$1; shift; [ -f "$OUT/$nm.jsonl" ] && grep -q summary "$OUT/$nm.jsonl" || $PY harness/train2.py --name "$nm" $DATA "$@"; }
+run() { _rn=$1; shift; [ -f "$OUT/$_rn.jsonl" ] && grep -q summary "$OUT/$_rn.jsonl" || $PY harness/train2.py --name "$_rn" $DATA "$@"; }
 S384="--d 384 --steps 12200 --muon --muon-lr 0.01 --tst 4,0.25 --oe 262144,3,4"
 run loo-no-vres    $S384 --pko --x0-shortcut --normuon
 run loo-no-pko     $S384 --value-res --x0-shortcut --normuon

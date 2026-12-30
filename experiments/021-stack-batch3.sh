@@ -15,7 +15,7 @@ OUT=runs/021
 mkdir -p $OUT
 C="--d 384 --layers 6 --seq 256 --batch 16 --eval-every 1000 --vocab 8192 --data-dir /Volumes/KINGSTON/caches/finewebedu-bpe8k --steps 12200 --out $OUT"
 S="--tst 4,0.25 --oe 262144,3,4 --muon --value-res --pko --x0-shortcut --normuon"
-run() { nm=$1; shift; [ -f "$OUT/$nm.jsonl" ] && grep -q summary "$OUT/$nm.jsonl" || $PY harness/train2.py --name "$nm" $C $S "$@"; }
+run() { _rn=$1; shift; [ -f "$OUT/$_rn.jsonl" ] && grep -q summary "$OUT/$_rn.jsonl" || $PY harness/train2.py --name "$_rn" $C $S "$@"; }
 loss() { grep -h summary "$OUT/$1.jsonl" | sed 's/.*"final_val_loss": \([0-9.]*\).*/\1/'; }
 CELLS="ve2:--muon-lr_0.01_--ve_2 unet:--muon-lr_0.01_--unet tail5:--muon-lr_0.01_--tail-avg_0.05 tail10:--muon-lr_0.01_--tail-avg_0.1 mlr0.005:--muon-lr_0.005 mlr0.02:--muon-lr_0.02"
 for c in $CELLS; do run ${c%%:*} $(echo ${c#*:} | tr _ ' '); done
