@@ -313,3 +313,15 @@ On 019's four-lever stack (3.5875 ± 0.0058, 2.65x). Script `experiments/021-sta
 - **Muon LR 0.01 is still optimal** on the current stack, so the earlier cells were not held back by a stale LR.
 - The run() name-clobbering bug recurred (the loop variable was renamed to the one run() used); seed 2 was saved as `ve2@s1@s2` and renamed after checking its config. run() in 019–021 now uses `_rn`.
 - Next (022): the three small ones together, since batch 2 showed weak levers compounding; and a 512k-row oe table.
+
+## 2026-12-31 — 022: batch-3 levers combined; 512k-row oe table (d=384)
+
+On 019's four-lever stack (3.5875 ± 0.0058, 2.65x). Script `experiments/022-batch3-combo.sh`, analysis `harness/analyze_022.py`.
+
+| cell | seeds | loss | vs AdamW | on stack |
+|---|---|---|---|---|
+| oe table 262k → 524k rows | 3 | 3.5752 ± 0.0051 | **2.80x** | 1.056x |
+| + value embeddings ×2 + U-net + tail average 10% | 3 | 3.5764 ± 0.0049 | 2.79x | 1.051x |
+
+- **No compounding in batch 3:** the three together (1.051x) are barely above value embeddings alone (1.044x), so U-net and tail averaging add ~0 here. Keep value embeddings, drop the other two.
+- **The oe table still pays:** doubling rows gives −0.012 nats, on 017's log-linear trend (~0.03–0.04 per 10x rows). Next: value embeddings + 512k table together, and a 1M-row table (~4.8 GB).
