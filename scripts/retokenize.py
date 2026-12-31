@@ -52,24 +52,34 @@ def main():
     p.add_argument("--vocab", type=int, default=8192)
     p.add_argument("--train-shards", type=int, default=2)
     p.add_argument("--sample-tokens", type=int, default=30_000_000, help="GPT-2 tokens of text to train BPE on")
+    p.add_argument("--tokenizer", default=None, help="reuse this tokenizer.json instead of training a new BPE")
+    p.add_argument("--skip-existing", action="store_true", help="leave output shards that already exist")
     a = p.parse_args()
     src, dst = Path(a.src), Path(a.dst)
     dst.mkdir(parents=True, exist_ok=True)
     enc = tiktoken.get_encoding("gpt2")
 
-    tok = Tokenizer(models.BPE())
-    tok.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
-    tok.decoder = decoders.ByteLevel()
-    trainer = trainers.BpeTrainer(vocab_size=a.vocab, special_tokens=["<|eot|>"],
-                                  initial_alphabet=pre_tokenizers.ByteLevel.alphabet())
-    first = sorted(src.glob("finewebedu_train_*.bin"))[0]
-    tok.train_from_iterator(documents(first, enc, a.sample_tokens), trainer)
+    if a.tokenizer:
+        tok = Tokenizer.from_file(a.tokenizer)
+        tok.save(str(dst / "tokenizer.json"))
+        print("reusing BPE", a.tokenizer, tok.get_vocab_size())
+    else:
+        tok = Tokenizer(models.BPE())
+        tok.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+        tok.decoder = decoders.ByteLevel()
+        trainer = trainers.BpeTrainer(vocab_size=a.vocab, special_tokens=["<|eot|>"],
+                                      initial_alphabet=pre_tokenizers.ByteLevel.alphabet())
+        first = sorted(src.glob("finewebedu_train_*.bin"))[0]
+        tok.train_from_iterator(documents(first, enc, a.sample_tokens), trainer)
+        tok.save(str(dst / "tokenizer.json"))
+        print("trained BPE", tok.get_vocab_size())
     assert tok.token_to_id("<|eot|>") == 0
-    tok.save(str(dst / "tokenizer.json"))
-    print("trained BPE", tok.get_vocab_size())
 
     shards = [sorted(src.glob("finewebedu_val_*.bin"))[0]] + sorted(src.glob("finewebedu_train_*.bin"))[:a.train_shards]
     for path in shards:
+        name = path.name.replace("finewebedu_", f"finewebedu{a.vocab // 1024}k_")
+        if a.skip_existing and (dst / name).exists():
+            print("exists:", name); continue
         out, batch, n_in = [], [], 0
         def flush():
             for e in tok.encode_batch(batch):
@@ -81,7 +91,6 @@ def main():
                 flush()
         flush()
         n_in = len(read_shard(path))
-        name = path.name.replace("finewebedu_", f"finewebedu{a.vocab // 1024}k_")
         write_shard(dst / name, out)
         print(f"{path.name}: {n_in:,} gpt2 tokens -> {len(out):,} tokens ({len(out) / n_in:.2f}x)", flush=True)
 

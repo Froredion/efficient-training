@@ -448,3 +448,5 @@ Tuned AdamW d=384 at 400M tokens: 3.4659 (11,740 s, timed alone). The 024 recipe
 
 - **The speedup grows with training length** (4.1x → ~5.1x from 4.7 to 9.4 tokens/param), as the over-encoding paper predicts for large tables ("the larger vocabulary size requires longer training until the gains converge"). Muon's gain is known to shrink with longer training, so the tables are carrying the growth; not separated here.
 - The 5.06x is extrapolated past AdamW's last point; on this curve extrapolation has come in low every time (029 part 1). Next: the recipe at 200M tokens, and AdamW at 800M to bracket it.
+
+**Data caveat found 2027-01-01:** the 8k-BPE training set (`finewebedu-bpe8k`) is only 2 shards, ~237M tokens, sampled as random windows. Runs up to 200M tokens stay under one pass; 030's AdamW at 400M saw the data ~1.7 times, which could make AdamW look worse and inflate the 100M-token speedup. Built `finewebedu-bpe8k-big`: same tokenizer (reused via the new `--tokenizer` flag in `scripts/retokenize.py`, checked token for token on shard 1) and the same val shard, 8 train shards (~950M tokens). 031 reruns AdamW at 400M on it to measure the repetition cost.
