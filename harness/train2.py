@@ -98,14 +98,25 @@ class Block(nn.Module):
         self.vlam = None   # value residual: v <- lam*v + (1-lam)*v1 (layers after the first)
         self.pko = False   # partial RoPE (first half of head dims) + keys shifted +1 on the static half
 
+    def enable_inject(self, d):
+        """Engram-style memory injection: x += sigmoid(<norm(x), norm(K m)>/sqrt(d)) * V m, m = n-gram memory.
+        V is zero-initialised, so the block is unchanged at init. K, V live in the block (trained by Muon)."""
+        self.inj_k = nn.Linear(d, d, bias=False)
+        self.inj_v = nn.Linear(d, d, bias=False)
+        nn.init.normal_(self.inj_k.weight, std=d ** -0.5)
+        nn.init.zeros_(self.inj_v.weight)
+
     def enable_value_res(self):
         self.vlam = nn.Parameter(torch.tensor(0.5))
 
     def enable_qk_gain(self):
         self.qk_gain = nn.Parameter(torch.ones(self.heads, 1, 1))
 
-    def forward(self, x, cos, sin, v1=None, ve=None):
+    def forward(self, x, cos, sin, v1=None, ve=None, mem=None):
         B, T, C = x.shape
+        if mem is not None and hasattr(self, "inj_k"):
+            g = (F.rms_norm(x, (C,)) * F.rms_norm(self.inj_k(mem), (C,))).sum(-1, keepdim=True) / C ** 0.5
+            x = x + torch.sigmoid(g) * self.inj_v(mem)
         q, k, v = self.qkv(F.rms_norm(x, (C,))).split(C, dim=2)
         q, k, v = (t.view(B, T, self.heads, C // self.heads).transpose(1, 2) for t in (q, k, v))
         if ve is not None:  # value embedding: token-indexed table added to V
@@ -213,7 +224,7 @@ class OverEncoder(nn.Module):
 
 class GPT(nn.Module):
     def __init__(self, d, layers, heads, ngram=False, ngram_rows=1, qk_gain=False, softcap=None, oe=None,
-                 value_res=False, pko=False, x0_shortcut=False, ve=0, unet=False):
+                 value_res=False, pko=False, x0_shortcut=False, ve=0, unet=False, inject=()):
         super().__init__()
         self.d, self.heads, self.softcap, self.pko = d, heads, softcap, pko
         self.ngram_n = VOCAB * ngram_rows
@@ -245,6 +256,8 @@ class GPT(nn.Module):
             self.ve_of[layers - 1 - j] = j
         # U-net skips: output of block i (i < layers//2) is added, gated, before block layers-1-i
         self.skip_w = nn.Parameter(torch.zeros(layers // 2)) if unet else None
+        for i in inject:
+            self.blocks[i].enable_inject(d)
         self.ngram = None
         if ngram:  # modded-nanogpt record #62 style bigram hash, zero init, per-layer gates
             self.ngram = nn.Embedding(self.ngram_n, d)
@@ -262,11 +275,14 @@ class GPT(nn.Module):
         B = idx.size(0)
         x = self.tok(idx)
         if self.oe is not None and group == 1:
-            x = (x + self.oe(idx)) / (1 + self.oe.k * (self.oe.n - 1))
+            mem = self.oe(idx) / (self.oe.k * (self.oe.n - 1))
+            x = (x + self.oe.k * (self.oe.n - 1) * mem) / (1 + self.oe.k * (self.oe.n - 1))
         if group > 1:
             x = x.view(B, -1, group, self.d).mean(2)
         T = x.size(1)
         cos, sin = self.rope_cache(T, idx.device)
+        if not (self.oe is not None and group == 1):
+            mem = None
         bigram = None
         if self.ngram is not None and group == 1:
             prev = F.pad(idx[:, :-1], (1, 0))
@@ -288,7 +304,7 @@ class GPT(nn.Module):
             ve = None
             if ves is not None and i in self.ve_of:
                 ve = self.ve_lam[i].to(x.dtype) * ves[self.ve_of[i]]
-            x, v = b(x, cos, sin, v1, ve)
+            x, v = b(x, cos, sin, v1, ve, mem)
             if v1 is None:
                 v1 = v
             if self.skip_w is not None and i < L // 2:
@@ -439,6 +455,7 @@ def main():
     p.add_argument("--normuon", action="store_true", help="NorMuon per-row normalization after Newton-Schulz")
     p.add_argument("--ve", type=int, default=0, help="value-embedding tables (U-net patterned)")
     p.add_argument("--unet", action="store_true", help="gated U-net skips between mirrored blocks (zero init)")
+    p.add_argument("--inject", default="", help="comma list of block indices that re-inject the oe memory (Engram-style)")
     p.add_argument("--tail-avg", type=float, default=0.0, help="evaluate the final model as the uniform "
                    "average of weights over this last share of steps")
     p.add_argument("--eval-every", type=int, default=100)
@@ -466,7 +483,8 @@ def main():
     oe = tuple(int(float(v)) for v in args.oe.split(",")) + (args.oe_opt,) if args.oe else None
     model = GPT(args.d, args.layers // 2 if grow_step else args.layers, heads, args.ngram,
                 args.ngram_rows, args.qk_gain, args.softcap, oe, args.value_res, args.pko,
-                args.x0_shortcut, args.ve, args.unet).to(device)
+                args.x0_shortcut, args.ve, args.unet,
+                tuple(int(i) for i in args.inject.split(",") if i)).to(device)
     opts = build_optimizers(model, args)
     tst_s, tst_steps = 1, 0
     if args.tst:

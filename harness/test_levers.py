@@ -291,6 +291,26 @@ def test_oe_rowrms_matches_brute_force_and_saves_memory():
     assert torch.equal(oe.table0[rest], t0[rest])
 
 
+def test_inject_noop_at_init_causal_flops_and_muon():
+    import argparse
+    from train2 import build_optimizers
+    torch.manual_seed(5); a = GPT(D, L, H, oe=(1000, 3, 2)).eval()
+    torch.manual_seed(5); b = GPT(D, L, H, oe=(1000, 3, 2), inject=(1, 2)).eval()
+    b.oe.load_state_dict(a.oe.state_dict())
+    x = torch.randint(0, VOCAB, (2, 10))
+    assert torch.allclose(a(x), b(x), atol=1e-6), "V is zero-init: no-op at init"
+    assert b.flops_per_position(16) - a.flops_per_position(16) == 6 * 2 * 2 * D * D
+    for blk in b.blocks:
+        torch.nn.init.normal_(blk.proj.weight, std=0.1); torch.nn.init.normal_(blk.out.weight, std=0.1)
+        if hasattr(blk, "inj_v"):
+            torch.nn.init.normal_(blk.inj_v.weight, std=0.1)
+    assert causal_ok(b)
+    assert b(torch.randint(0, VOCAB, (2, 12)), group=4).shape == (2, 3, VOCAB), "no memory in the tst phase"
+    args = argparse.Namespace(muon=True, muon_lr=0.01, muon_wd=0.0, cwd=False, normuon=False, embed_lr=0.01, lr=0.003)
+    muon_ids = {id(p) for p in build_optimizers(b, args)[0].param_groups[0]["params"]}
+    assert id(b.blocks[1].inj_k.weight) in muon_ids and id(b.blocks[2].inj_v.weight) in muon_ids
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
