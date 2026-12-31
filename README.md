@@ -2,37 +2,49 @@
 
 Research into making neural-network training much more efficient: reaching the same model quality with far less compute.
 
-**Status: pilot study, December 2026.** Everything here ran on one 16 GB Apple Silicon laptop. Results are small-scale, mostly single-seed, and labelled as such. A GPU stage with larger models and seed replication is planned.
+**Status: small-scale study, December 2026.** Everything here ran on one 16 GB Apple Silicon laptop, on GPTs of 4.7M–24M non-embedding parameters trained on FineWeb-Edu. Main results use 3 seeds, a baseline tuned at every size, and compute measured at equal validation loss. Whether they hold at 100M+ parameters is the open question.
 
 ## Findings in brief
 
-1. **Do training-efficiency gains compound? First evidence says yes, possibly better than multiplicatively.** Six pretraining levers were tested alone and combined on a small GPT (FineWeb-Edu, 50M tokens): Muon, model growth, token superposition, sequence-length warmup, hashed bigram tables and weight averaging in place of LR decay. Muon and bigram tables multiply almost exactly: 1.47x × 1.08x = 1.58x expected, and 1.58x measured. All six together reach **1.86x, where multiplying their individual speedups predicts 1.54x**, so the combination did about 21% better than expected. That is single-seed and needs replication. No published study measures how these levers interact; see [the novelty checks](notes/novelty/).
-2. **Compressing the backward pass doesn't work at this scale.** We measured how much of the backward pass is waste ([details](#2-where-is-the-waste-in-the-backward-pass)). Computing weight gradients from the most informative half of tokens is nearly free late in training, but that caps the end-to-end gain at about 1.2x. A low-rank backward fails outright, because the backpropagated error signal is not low rank and its rank *grows* during training.
-3. **No single lever reaches 10x at small scale; compounding is the only route.** A survey of six directions ([map](notes/directions/README.md)) puts every individual lever at a ceiling of about 1.2–3x against a tuned baseline. Historically, large efficiency gains came from a few scale-dependent shifts plus many modest gains stacking. That makes "do gains multiply or overlap?" the central question.
+1. **A stack of published and new levers reaches the loss of tuned AdamW with 4.0x fewer FLOPs and 3.1x less wall-clock** (d=384, 10.6M params, 50M tokens, 3 seeds; [details](#1-stacking-levers)). The baseline is AdamW with its LR swept and a full decay at every budget, measured out to 200M tokens, so the 4.0x is not extrapolated.
+2. **The stack mostly holds with size and training length.** 3.40x / 3.27x / 2.86x at d=256 / 384 / 576 (the larger two against a baseline curve extrapolated past its last point, which this study found *underestimates* speedups). With 2x longer training (100M tokens) it is ≥3.84x.
+3. **Most of the gain comes from cheap memory, not compute.** Hashed n-gram input tables (over-encoding) and value embeddings cost no FLOPs, and their gain keeps growing with table size up to the 4M rows (1.6B values) that fit in this laptop's memory. A row-wise RMSprop for the tables beats lazy Adam and needs a third of the memory. The tables dwarf the model (1.6B values vs 23M dense parameters), so a memory-aware scoreboard is the next honest step.
+4. **Tuning the baseline changes the story.** An early pilot found the levers combining "21% better than multiplicatively"; with every cell's LR tuned that effect vanished: the default LR was too high for AdamW, and Muon tolerates high LRs better. Speedups here are all against the tuned baseline.
+5. **Compressing the backward pass doesn't work at this scale** (capped at ~1.2x; the backpropagated error signal is not low rank, [details](#2-where-is-the-waste-in-the-backward-pass)).
 
-## 1. Do efficiency gains compound?
+## 1. Stacking levers
 
-**Setup.** A modern small GPT (RoPE, RMSNorm, QK-norm, ReLU²; d=256, 4 layers, GPT-2 tokenizer) trained on FineWeb-Edu for 50M tokens with 4096 positions per step. Each lever is a flag in [`harness/train2.py`](harness/train2.py). **Speedup** = the FLOPs the baseline needs to reach a run's final validation loss, divided by the FLOPs the run used. The baseline curve comes from three runs (12M/25M/50M tokens), each with its LR fully decayed. Speedups past the 50M-token baseline are extrapolated along its power law. **Expected** speedup of a combination = the individual speedups multiplied together, which is what you'd get if each lever removed a separate waste. For all six: 1.47 × 1.08 × 1.01 × 1.01 × 1.01 × 0.95 ≈ 1.54x (computed from the unrounded speedups). A speedup equal to the expected one means the gains multiply cleanly; below it, they overlap (they draw on the same slack); above it, they reinforce each other.
+**Setup.** A modern small GPT (RoPE, RMSNorm, QK-norm, ReLU², 6 layers, untied head) on FineWeb-Edu re-tokenized to an 8k byte-level BPE (so the output head doesn't dominate a small model's FLOPs). Sequence 256, batch 16, 50M tokens (~4.7 tokens/param) unless stated. Every lever is a flag in [`harness/train2.py`](harness/train2.py), with tests in [`harness/test_levers.py`](harness/test_levers.py). **Speedup** = FLOPs the tuned AdamW curve needs to reach a run's mean final validation loss, divided by the run's FLOPs. Lookup tables are not counted as FLOPs; their projections are. **Wall-clock** speedups use the same curve timed with the laptop otherwise idle.
 
-| Run | Final val loss | Expected if gains multiply | Speedup |
+**The stack at d=384, built up in order** (each row adds to the one above; 3 seeds per row; [`notes/log.md`](notes/log.md) 009–029):
+
+| Added | What it is | Loss | FLOPs speedup | Wall-clock |
+|---|---|---|---|---|
+| — | tuned AdamW, 50M tokens | 3.815 | 1.00x | 1.00x |
+| Muon | orthogonalized-momentum optimizer for hidden matrices | 3.739 | 1.39x | |
+| token superposition | first 25% of steps on 4-token groups (mean input, multi-hot target) | 3.726 | 1.47x | 1.37x |
+| over-encoding | hashed 2- and 3-gram input embeddings, 262k rows ([arXiv 2501.16975](https://arxiv.org/abs/2501.16975)) | 3.652 | 2.04x | 1.82x |
+| value residual, x₀ shortcut, NorMuon, partial RoPE + key offset | speedrun-style residual routing and optimizer tweaks | 3.588 | 3.03x | 2.54x |
+| value embeddings + 1M rows | token-indexed tables added to attention values | 3.562 | 3.54x | 2.73x |
+| **4M rows, row-wise RMSprop tables** | one second-moment scalar per row, no momentum | **3.541** | **4.04x** | **3.13x** |
+
+**Against size and training length** (3 seeds; the tuned AdamW baseline is re-swept at every size):
+
+| Size | Table rows | Four-lever stack | Full stack |
 |---|---|---|---|
-| Baseline (50M tokens) | 4.797 | | 1.00x |
-| Muon | 4.693 | | **1.47x** |
-| Hashed bigram table | 4.777 | | 1.08x |
-| Sequence-length warmup | 4.797 | | 1.01x |
-| Token superposition (s=4, first 25%) | 4.793 | | 1.01x |
-| Model growth (half depth for first 25%) | 4.803 | | 1.01x |
-| Weight EMA instead of LR decay | 4.810 | | 0.95x |
-| Muon + bigram | 4.672 | 1.58x | **1.58x** |
-| Token superposition + growth | 4.793 | 1.02x | 1.04x |
-| **All six** | **4.637** | 1.54x | **1.86x** |
+| d=256, 4.7M | 4M | 2.74x | 3.40x |
+| d=384, 10.6M | 4M | 3.03x | 4.04x |
+| d=384, 100M tokens (1 seed) | 4M | | ≥3.84x |
+| d=576, 23.9M | 2M (4M doesn't fit) | 2.58x | 2.86x |
 
-Full table: [`runs/005/RESULTS.txt`](runs/005/RESULTS.txt). Lab notes: [`notes/log.md`](notes/log.md).
+d=256 and d=576 are against curves that stop at 2x the base budget, so speedups beyond 2x there are extrapolated and likely low.
+
+**What did not help** on top of the stack (each within noise or worse, 1–3 seeds): U-net skips, tail weight averaging, Engram-style re-injection of the n-gram memory, Muon weight decay and cautious decay, QK gain, logit softcap, Muon momentum warmup, top-k MLP activation caps, re-tuning the Muon LR or the superposition phase length. Removing token superposition costs 0.037 nats (it is worth ~1.18x inside the stack).
 
 **Read these with care:**
-- **One seed, no per-lever tuning.** Seed-to-seed noise in final loss has not been measured yet. The all-six vs Muon+bigram gap is 0.035 nats.
-- **The output head dominates this model.** With a 50k vocabulary and width 256, the output projection holds 80% of the matmul FLOPs. Levers that save compute inside the transformer blocks (growth, sequence-length warmup, token superposition) can show little here. At GPT-2-small size the head's share falls to 31%. The four levers that did nothing alone are therefore untested at a fair size. That they still add ~1.2x on top of Muon+bigram is the most interesting signal in this pilot.
-- **Short runs:** about 2 tokens per parameter. Several levers act on early training, so their gains may change at realistic training lengths.
+- **Tiny models, short runs.** Muon's gain shrinks with size (1.57x → 1.35x from d=256 to d=576), as published work also finds. The table gain held from d=256 to d=384 but fell at d=576 (partly the smaller table).
+- **Parameters.** The FLOPs metric counts lookups as free. The best stack holds 1.6B table values; at scale that is memory and bandwidth, not FLOPs.
+- **Wall-clock is MPS-specific.** The stack spends ~1.3x AdamW's seconds per token here (Muon's Newton–Schulz, embedding gradients); a GPU will differ.
 
 ## 2. Where is the waste in the backward pass?
 
@@ -70,13 +82,16 @@ Before any experiment was built, each candidate idea got a novelty check against
 ## Reproduce
 
 ```sh
-uv venv .venv && uv pip install --python .venv/bin/python torch numpy
+uv venv .venv && uv pip install --python .venv/bin/python torch numpy tiktoken
 sh scripts/fetch_data.sh 4                     # FineWeb-Edu, GPT-2 tokens: val + 4×100M train
+.venv/bin/python scripts/retokenize.py --src data/finewebedu10B-gpt2 \
+    --dst /path/to/finewebedu-bpe8k --vocab 8192 --train-shards 2
 .venv/bin/python harness/test_levers.py        # lever correctness tests (CPU, seconds)
-./experiments/005-mac-long.sh                  # levers alone (~8 h on an M-series laptop)
-./experiments/006-mac-combos.sh                # combinations (~3 h)
-.venv/bin/python harness/compare2.py runs/005  # speedups and interactions
+./experiments/024-rowrms-tables.sh             # the best stack at d=384 (~30 min per run)
+.venv/bin/python harness/analyze_024.py
 ```
+
+Each `experiments/NNN-*.sh` has a matching `harness/analyze_NNN.py`. Scripts point at `/Volumes/KINGSTON/caches/finewebedu-bpe8k`; change `--data-dir`.
 
 The backward-pass probes use character-level TinyShakespeare:
 
@@ -90,30 +105,29 @@ mkdir -p data/raw && curl -L https://raw.githubusercontent.com/karpathy/char-rnn
 
 | Path | What it is |
 |---|---|
-| `harness/train2.py` | Compounding-study harness: small modern GPT on FineWeb-Edu, six levers as flags, FLOPs counted per phase |
-| `harness/compare2.py` | Compute-at-equal-loss speedups and pairwise interactions |
+| `harness/train2.py` | Main harness: small modern GPT on FineWeb-Edu, every lever a flag, FLOPs counted per phase |
 | `harness/test_levers.py` | Correctness tests for each lever |
+| `harness/compare2.py` | Compute-at-equal-loss interpolation |
+| `harness/analyze_NNN.py` | Analysis for experiment NNN |
+| `harness/fact_ceiling.py` | 013: how much of the loss drop is fact-like |
+| `harness/rl/` | RL early-extrapolation (RELEX) reproduction and scoring |
 | `harness/probe_*.py`, `harness/lowrank.py` | Backward-pass waste probes |
-| `harness/train.py`, `harness/compare.py` | Original char-level harness |
 | `experiments/NNN-*.sh` | One script per experiment |
 | `notes/log.md` | Lab notebook: what each experiment found and what it means |
+| `notes/frontier/stacking-inventory.md` | Ranked inventory of levers to stack, with published evidence |
 | `notes/directions/`, `notes/novelty/` | Literature surveys and novelty checks |
-| `reports/`, `research_notes/` | Earlier survey of efficient post-training |
 | `runs/*/RESULTS.txt` | Result tables (raw logs are not committed) |
 
 ## Method rules
 
 1. **Report compute-to-target, not final loss alone.** Speedup = baseline compute at equal loss / method compute, with a baseline fully decayed at each budget.
-2. **Same eval batches for every run**, so loss differences aren't sampling noise.
-3. **Seeds before claims.** A speedup under ~10% isn't believed until it holds across 3 seeds. The compounding result above has not yet met this bar.
-4. **Tune the baseline too.** A new method against an untuned baseline is the most common fake win in this field.
-5. **Check novelty before building.** Search the literature first, and build only what's unclaimed.
+2. **Tune the baseline too,** at every size. A new method against an untuned baseline is the most common fake win in this field; it happened here (finding 4).
+3. **Measure the baseline curve past the method's loss.** Extrapolating it underestimated speedups by up to ~25% here (3.29x vs a measured 4.04x).
+4. **Same eval batches for every run**, so loss differences aren't sampling noise.
+5. **Seeds before claims.** A gain under ~5% isn't believed until it holds across 3 seeds.
+6. **Check novelty before building.** Search the literature first.
 
 ## Next
 
-A GPU stage:
-- block-dominated models (GPT-2-small size and up);
-- seed noise measured first;
-- per-lever LR tuning;
-- each lever alone, all pairs, and all six together;
-- the trend of each interaction with model size.
+- A memory-aware scoreboard (equal loss at equal total parameters or memory), since the tables are now most of the model.
+- A GPU stage at 50M–300M parameters: does the stack's speedup hold, and does the table gain keep growing with rows (16M+) and size?
