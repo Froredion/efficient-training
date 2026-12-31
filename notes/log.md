@@ -383,3 +383,17 @@ Four-lever stack + `--ve 2` + oe tables with `--oe-opt rowrms`, each size on its
 
 - **Honest wall-clock on this Mac: 2.65x.** Each stack run costs ~1.2–1.3x the seconds of an AdamW run with the same tokens (Newton–Schulz, table gathers and lazy updates), so wall-clock trails FLOPs by ~20%.
 - FLOP speedups here are ~3% higher than in 017–025 because the re-timed 100M baseline point landed 0.003 higher (3.6573 vs 3.654); within seed noise of the curve. The 010 curve stays the reference for FLOP numbers.
+
+## 2026-12-31 — 027: stacking batch 4 on the 024 recipe (d=384)
+
+Base: 024 recipe (3.5405 ± 0.0032, 3.27x). New flag `--inject I,J`: Engram-style re-injection of the oe memory at blocks I, J (context gate sigmoid(⟨norm x, norm Km⟩/√d), value Vm, V zero-init, K/V trained by Muon, +2d² matmul params per block counted). Script `experiments/027-stack-batch4.sh`, analysis `harness/analyze_027.py`. One seed each.
+
+| cell | loss | Δ | vs AdamW | on recipe |
+|---|---|---|---|---|
+| tst phase 25% → 15% | 3.5362 | −0.004 | 3.34x | 1.02x |
+| inject at blocks 1, 3 | 3.5406 | +0.000 | 3.15x | 0.96x |
+| inject at block 1 | 3.5419 | +0.001 | 3.19x | 0.98x |
+| tst phase 25% → 40% | 3.5533 | +0.013 | 3.09x | 0.94x |
+
+- **Injection adds nothing:** the layer-0 input already extracts what the tables hold at this depth; its extra FLOPs make it a net loss. Dropped.
+- **tst wants a shorter phase with the tables** (40% clearly worse; 15% slightly better, inside noise). The tables only train after the phase, so tst now competes with them. Next: 10% and no tst.
