@@ -24,6 +24,9 @@ base = [fin(R / "026" / f"adamw-{n}.jsonl") for n in ("12M", "25M", "50M", "100M
 base = [b for b in base if b]
 fc = sorted((b["flops"], b["final_val_loss"]) for b in base)
 tc = sorted((b["seconds"], b["final_val_loss"]) for b in base)
+base += [b for b in [fin(R / "030/adamw-400M.jsonl")] if b]
+fc = sorted((b["flops"], b["final_val_loss"]) for b in base)
+tc = sorted((b["seconds"], b["final_val_loss"]) for b in base)
 print("AdamW curve:", [(f"{b['tokens'] / 1e6:.0f}M", b["final_val_loss"], round(b["seconds"])) for b in base])
 cells = {"recipe 50M (024, 3 seeds)": [fin(R / "024" / f"rowrms-4m{s}.jsonl") for s in ("", "@s1", "@s2")],
          "recipe 100M (029)": [fin(R / "029/recipe-100M.jsonl")]}

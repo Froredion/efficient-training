@@ -432,3 +432,7 @@ Tuned AdamW d=384 at 200M tokens: 3.5438 (5,642 s, timed alone). 028's tst 15% c
 - Headline at d=384, 50M tokens: **4.0x fewer FLOPs, 3.1x less wall-clock on this Mac** than tuned AdamW.
 - The d=256 / d=576 numbers (015, 018, 020, 025) use curves that stop at 2x budget, so their large speedups are also extrapolated and likely underestimated the same way.
 - Within-experiment comparisons ("on stack" ratios) were all computed against the same curve, so the lever rankings stand.
+
+## 2026-12-31 — 029 (part 2): the recipe at 100M tokens
+
+024 recipe at 100M tokens (24,400 steps, 1 seed): **3.4387**, below AdamW's 200M point (3.5438). Against the curve extrapolated past 200M: **3.84x FLOPs, 2.96x wall-clock** (50M: 4.04x / 3.13x). Part 1 showed this extrapolation underestimates speedups, so 3.84x is closer to a floor: **the speedup roughly holds at 2x longer training** (~9.4 tokens/param). 030 runs AdamW at 400M tokens to measure it.
