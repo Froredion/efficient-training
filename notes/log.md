@@ -397,3 +397,5 @@ Base: 024 recipe (3.5405 ± 0.0032, 3.27x). New flag `--inject I,J`: Engram-styl
 
 - **Injection adds nothing:** the layer-0 input already extracts what the tables hold at this depth; its extra FLOPs make it a net loss. Dropped.
 - **tst wants a shorter phase with the tables** (40% clearly worse; 15% slightly better, inside noise). The tables only train after the phase, so tst now competes with them. Next: 10% and no tst.
+
+**Wall-clock overhead breakdown (d=384, 150 steps, Mac idle, no tst phase):** AdamW 17.4 s; + Muon 18.9 (+8.6%); + NorMuon 19.1; + value residual/PKO/x₀ 20.0; + ve ×2 21.5 (+8.6%); + oe 262k rowrms 22.2; + oe 4M 22.8 (1.31x AdamW). Value embeddings cost ~8.6% wall-clock on MPS for a 1.044x loss gain, so on this Mac they are about break-even in wall-clock (dense 8192×384 grads + Adam; GPU cost likely lower). Table size is cheap in wall-clock (4M rows only +3% over 262k).
