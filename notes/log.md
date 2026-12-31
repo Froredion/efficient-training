@@ -436,3 +436,15 @@ Tuned AdamW d=384 at 200M tokens: 3.5438 (5,642 s, timed alone). 028's tst 15% c
 ## 2026-12-31 — 029 (part 2): the recipe at 100M tokens
 
 024 recipe at 100M tokens (24,400 steps, 1 seed): **3.4387**, below AdamW's 200M point (3.5438). Against the curve extrapolated past 200M: **3.84x FLOPs, 2.96x wall-clock** (50M: 4.04x / 3.13x). Part 1 showed this extrapolation underestimates speedups, so 3.84x is closer to a floor: **the speedup roughly holds at 2x longer training** (~9.4 tokens/param). 030 runs AdamW at 400M tokens to measure it.
+
+## 2027-01-01 — 030: AdamW at 400M tokens — the speedup grows with training length
+
+Tuned AdamW d=384 at 400M tokens: 3.4659 (11,740 s, timed alone). The 024 recipe at 100M tokens (029: 3.4387, 3,650 s) **still beats it**, so the recipe needs <1/4 of AdamW's tokens.
+
+| recipe trained on | loss | measured floor (AdamW at 4x tokens is still worse) | estimate (curve 12M–400M) |
+|---|---|---|---|
+| 50M tokens (3 seeds) | 3.5405 | | **4.08x FLOPs, 3.16x wall-clock** (interpolated, 200M point) |
+| 100M tokens (1 seed) | 3.4387 | ≥3.96x FLOPs, ≥3.22x wall-clock | **5.06x FLOPs, 4.17x wall-clock** (extrapolated past 400M) |
+
+- **The speedup grows with training length** (4.1x → ~5.1x from 4.7 to 9.4 tokens/param), as the over-encoding paper predicts for large tables ("the larger vocabulary size requires longer training until the gains converge"). Muon's gain is known to shrink with longer training, so the tables are carrying the growth; not separated here.
+- The 5.06x is extrapolated past AdamW's last point; on this curve extrapolation has come in low every time (029 part 1). Next: the recipe at 200M tokens, and AdamW at 800M to bracket it.
