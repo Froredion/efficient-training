@@ -355,3 +355,31 @@ On the four-lever stack + `--ve 2`. New `--oe-opt rowrms`: lazy row-wise RMSprop
 - **New best: 3.27x vs tuned AdamW at d=384, 3 seeds.** Wall-clock unchanged (~1,850 s per run).
 - The 1M → 2M step (−0.003, single seeds) is smaller than 2M → 4M (−0.008); per-doubling gains are ~0.005–0.01 and noisy at one seed.
 - 8M rows would need ~13 GB in fp32: out of reach on this Mac. The tables are now 1.6B values vs the model's 17M; a parameter/memory-aware scoreboard is overdue.
+
+## 2026-12-31 — 025: the 024 recipe against size
+
+Four-lever stack + `--ve 2` + oe tables with `--oe-opt rowrms`, each size on its tuned muon-lr, 3 seeds. d=576 uses 2M rows (4M would need ~9.7 GB). Script `experiments/025-best-scaling.sh`, analysis `harness/analyze_025.py`.
+
+| size | rows | four-lever | recipe | four vs AdamW | recipe vs AdamW | on four |
+|---|---|---|---|---|---|---|
+| d=256, 4.7M | 4M | 3.8626 | 3.7986 | 2.74x | **3.40x** | 1.24x |
+| d=384, 10.6M | 4M | 3.5875 | 3.5405 | 2.65x | **3.27x** | 1.23x |
+| d=576, 23.9M | 2M | 3.3615 | 3.3440 | 2.58x | **2.86x** | 1.11x |
+
+- The table + ve gain holds from d=256 to d=384 but **drops at d=576** (1.11x). Half of that is the smaller table (d=384 with 2M rows: 1.19x, 1 seed); the rest may be a real decline with width. Not resolvable on the Mac: d=576 at 4M rows does not fit.
+- Seeds agree tightly at d=576 (3.3437 / 3.3435 / 3.3448).
+
+## 2026-12-31 — 026: wall-clock speedups, baseline re-timed alone
+
+010's AdamW curve was timed with other runs sharing the Mac (50M tokens: 3,324 s). Re-timed alone (same configs): 358 / 714 / 1,434 / 2,860 s for 12M / 25M / 50M / 100M tokens, losses within 0.003 of 010. Script `experiments/026-wallclock-baseline.sh`, analysis `harness/analyze_026.py`. Only cells timed with the Mac idle are listed.
+
+| cell (d=384) | loss | FLOP speedup | **wall-clock speedup** | seconds | dense params | table values |
+|---|---|---|---|---|---|---|
+| Muon+tst (re-timed) | 3.7243 | 1.48x | 1.37x | 1,555 | 16.9M | 0 |
+| + oe 262k | 3.6523 | 2.03x | 1.80x | 1,622 | 17.1M | 101M |
+| four-lever | 3.5875 | 2.72x | 2.30x | 1,703 | 17.1M | 101M |
+| + ve + oe 1M (Adam) | 3.5621 | 3.06x | 2.38x | 1,850 | 23.3M | 403M |
+| + ve + oe 4M (rowrms) | 3.5405 | 3.38x | **2.65x** | 1,842 | 23.3M | 1,611M |
+
+- **Honest wall-clock on this Mac: 2.65x.** Each stack run costs ~1.2–1.3x the seconds of an AdamW run with the same tokens (Newton–Schulz, table gathers and lazy updates), so wall-clock trails FLOPs by ~20%.
+- FLOP speedups here are ~3% higher than in 017–025 because the re-timed 100M baseline point landed 0.003 higher (3.6573 vs 3.654); within seed noise of the curve. The 010 curve stays the reference for FLOP numbers.
