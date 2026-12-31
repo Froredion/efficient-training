@@ -412,3 +412,23 @@ Base: 024 recipe (tst 25%; 3.5405 ± 0.0032). Script `experiments/028-tst-short.
 | none | 1 | 3.5772 | +0.037 | **0.85x** |
 
 - **tst is worth ~1.18x in the full stack**, up from 1.06x on Muon alone (013a): it interacts positively with the levers added since. The phase length is flat from 10% to 25%; keep 25%. 027's 15% edge was seed noise.
+
+## 2026-12-31 — 029 (part 1): AdamW at 200M tokens — earlier speedups above 2x were underestimated
+
+Tuned AdamW d=384 at 200M tokens: 3.5438 (5,642 s, timed alone). 028's tst 15% cell finished at 3 seeds: 3.5412 ± 0.0048 (= recipe).
+
+**The 024 recipe at 50M tokens (3.5405) beats AdamW at 200M.** Every d=384 speedup above ~2x had been extrapolated past the curve's last point (100M) with a power law through the last two points, which overestimated how fast AdamW keeps improving. Recomputed against the measured curve (026 + 029, 12M–200M):
+
+| cell (d=384, 3 seeds) | loss | old (010 curve, extrapolated) | **measured curve** | wall-clock (timed alone) |
+|---|---|---|---|---|
+| Muon | 3.7389 | 1.38x | 1.39x | |
+| Muon+tst | 3.7259 | 1.46x | 1.47x | |
+| + oe 262k (017) | 3.6523 | 2.00x | 2.04x | 1.82x |
+| + value residual (019) | 3.6176 | 2.33x | 2.52x | |
+| four-lever (019) | 3.5875 | 2.66x | 3.03x | 2.54x |
+| + ve + oe 1M (023) | 3.5621 | 2.98x | 3.54x | 2.73x |
+| **+ ve + oe 4M rowrms (024)** | 3.5405 | 3.29x | **4.04x** | **3.13x** |
+
+- Headline at d=384, 50M tokens: **4.0x fewer FLOPs, 3.1x less wall-clock on this Mac** than tuned AdamW.
+- The d=256 / d=576 numbers (015, 018, 020, 025) use curves that stop at 2x budget, so their large speedups are also extrapolated and likely underestimated the same way.
+- Within-experiment comparisons ("on stack" ratios) were all computed against the same curve, so the lever rankings stand.
