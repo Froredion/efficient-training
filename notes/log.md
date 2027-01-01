@@ -466,3 +466,18 @@ Tuned AdamW d=384 at 400M tokens: 3.4659 (11,740 s, timed alone). The 024 recipe
 - **The speedup is ~4x and flat with training length**, not growing. The apparent growth was the fixed-size baseline falling off the compute-optimal frontier. At 50M tokens the fixed-size and envelope numbers agree, so the headline 4.0x stands.
 - Scoring the 200M point needs larger AdamW models trained longer (d=576 at 450M tokens, d=768) — ~7+ h each here.
 - Method rule added: at long horizons, compare against the compute-optimal envelope over baseline sizes, not one size.
+
+## 2027-01-01 — 033 (MacBook Pro, M5 Max 64 GB): tables past 4M rows; 4M rows at d=576
+
+Set up a second machine: `ericksons-macbook-pro` over Tailscale, repo in `~/github/efficient-training`, same torch (2.16), 8-shard data copied (val shard checksum matches). ~3x faster per step than the Mac mini; shared with other work, so loss-per-FLOP only (no wall-clock). Script `experiments/033-mbp-big-tables.sh`, analysis `harness/analyze_033.py`. One seed each.
+
+| cell | loss | Δ vs same-machine repro | vs AdamW |
+|---|---|---|---|
+| d=384 4M rows, repro of 024 | 3.5344 | | 4.27x |
+| d=384 8M rows (~13 GB) | 3.5281 | −0.006 | 4.48x |
+| d=384 16M rows (~26 GB) | 3.5263 | −0.008 | 4.55x |
+| d=576 4M rows (~10 GB) | 3.2921 | −0.052 vs 025's 2M (Mac mini, 3 seeds) | 3.88x (extrapolated past AdamW's last d=576 point) |
+
+- **Machine/data offset:** the repro is 0.006 below 024's 3-seed mean (3.5405 ± 0.0032), ~2 seed sd. Cause not separated (8-shard data, chip, or seed). MBP cells are compared with MBP references.
+- **d=384 tables are saturating:** 4M → 8M −0.006, 8M → 16M −0.002.
+- **d=576 gains much more from 4M rows** (−0.052 vs 2M) than d=384 did from the same doubling (~−0.008). 025's lower gain at d=576 was mostly the memory cap. One seed; 034 adds seeds, an MBP 2M reference and 8M rows.
