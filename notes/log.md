@@ -510,3 +510,20 @@ Set up a second machine: `ericksons-macbook-pro` over Tailscale, repo in `~/gith
 - **Same data, same loss across machines** (3.3450 vs 3.3440). The 0.042 gap is the 2-shard set: a d=576 run draws 197M tokens from 237M, and the recipe's 1.6B-value tables memorize repeated n-grams. Eval curves separate late (step 16k: 3.585 on 8 shards vs 3.601 on 2). AdamW is far less sensitive (030/031: 0.009 at 1.7 passes, d=384).
 - So 033's "0.052 gain from 4M rows at d=576" was mostly data: **same-machine 2M → 4M is −0.008**, as at d=384, and 8M adds nothing. The d=576 results from the Mac mini (020, 025) are depressed by repetition.
 - The 8-shard set also helps at d=384 (033 repro 3.5344 vs 024's 3.5405). Next: rebuild the AdamW curves and the recipe seeds on the 8-shard set (036, MBP) so every comparison shares data.
+
+## 2027-01-02 — 034/035 (MacBook Pro): the d=576 gap was data repetition, not the machine
+
+| d=576 recipe cell | machine | data | loss | seeds |
+|---|---|---|---|---|
+| 2M rows (025) | Mac mini | 2-shard (~237M tokens) | 3.3440 | 3 |
+| **2M rows** | MBP | **2-shard** (symlinks to the same shards) | **3.3450** | 1 |
+| 2M rows | MBP | 8-shard (~950M) | 3.3031 | 1 |
+| 4M rows | MBP | 8-shard | 3.2948 ± (3 seeds) | 3 |
+| 8M rows | MBP | 8-shard | 3.2974 | 1 |
+
+AdamW d=576 at 450M tokens (032, 8-shard): 3.3101.
+
+- **Machine effect: none** (3.3450 vs 3.3440). **Repetition cost the recipe 0.042 nats** at d=576 with 197M tokens drawn from a 237M-token set (random windows, ~0.83 nominal passes), vs 0.009 for AdamW at 1.7 passes (031). The 1.6B-value tables memorize training n-grams, so repeated data erodes them far faster than it erodes a dense model. **Caveat for the recipe: it needs plentiful unique data.**
+- **Corrected d=576 result: ~4.4x vs AdamW** (4M rows, 3 seeds, 8-shard; slightly past AdamW's last d=576 point). 025's 2.86x and 020's d=576 numbers were deflated by repetition. With this, the speedup does **not** shrink with size: ~3.4x (d=256, 2-shard, 22M tokens, little repetition), ~4.1–4.3x (d=384), ~4.4x (d=576).
+- Same-machine 2M → 4M at d=576 is −0.008, like d=384; 8M adds nothing. Table size saturates at ~4M rows at both widths for these token budgets.
+- d=384 at 50M tokens on the 2-shard set likely lost a little too (033's 8-shard repro was 0.006 lower). 036 reruns the main d=384 and d=256 cells on the 8-shard set.
