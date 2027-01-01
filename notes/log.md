@@ -450,3 +450,19 @@ Tuned AdamW d=384 at 400M tokens: 3.4659 (11,740 s, timed alone). The 024 recipe
 - The 5.06x is extrapolated past AdamW's last point; on this curve extrapolation has come in low every time (029 part 1). Next: the recipe at 200M tokens, and AdamW at 800M to bracket it.
 
 **Data caveat found 2027-01-01:** the 8k-BPE training set (`finewebedu-bpe8k`) is only 2 shards, ~237M tokens, sampled as random windows. Runs up to 200M tokens stay under one pass; 030's AdamW at 400M saw the data ~1.7 times, which could make AdamW look worse and inflate the 100M-token speedup. Built `finewebedu-bpe8k-big`: same tokenizer (reused via the new `--tokenizer` flag in `scripts/retokenize.py`, checked token for token on shard 1) and the same val shard, 8 train shards (~950M tokens). 031 reruns AdamW at 400M on it to measure the repetition cost.
+
+## 2027-01-01 — 031: longer horizons, and why the baseline must be compute-optimal
+
+8-shard data set (same tokenizer). AdamW d=384 at 400M: 3.4567 (vs 3.4659 on the 2-shard set, so repetition cost AdamW only 0.009 nats); at 800M: 3.3998. The recipe at 200M tokens: **3.2957**.
+
+**Correction to 030.** Against the fixed d=384 AdamW curve the recipe's speedup *looks* like it grows with training (4.07x at 50M tokens, 4.93x at 100M, "14.5x" at 200M by extrapolation). But at 400M–800M tokens (24–47 tokens/param) the d=384 baseline is overtrained: **d=576 AdamW at 225M tokens (4.1e16 FLOPs, 3.4083) beats d=384 at 800M (7.2e16, 3.3998)**. The fair baseline is the best AdamW of *any* size at each FLOP budget (the envelope over d=256/384/576):
+
+| recipe trained on | recipe FLOPs | loss | AdamW envelope reaches it at | **speedup vs envelope** | vs fixed d=384 |
+|---|---|---|---|---|---|
+| 50M tokens (3 seeds) | 4.5e15 | 3.5405 | ~1.85e16 (d=384 200M and d=576 112M agree) | **~4.1x** | 4.07x |
+| 100M tokens | 9.0e15 | 3.4387 | ~3.75e16 (d=576, between 112M and 225M) | **~4.1x** | 4.93x |
+| 200M tokens | 1.8e16 | 3.2957 | beyond every AdamW run (best: d=576 at 4.1e16, 3.408) | not measured | |
+
+- **The speedup is ~4x and flat with training length**, not growing. The apparent growth was the fixed-size baseline falling off the compute-optimal frontier. At 50M tokens the fixed-size and envelope numbers agree, so the headline 4.0x stands.
+- Scoring the 200M point needs larger AdamW models trained longer (d=576 at 450M tokens, d=768) — ~7+ h each here.
+- Method rule added: at long horizons, compare against the compute-optimal envelope over baseline sizes, not one size.
