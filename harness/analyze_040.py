@@ -28,13 +28,13 @@ def curve(paths):
     return sorted((r["flops"], r["final_val_loss"]) for r in map(fin, paths) if r)
 
 
-CURVES = {
+CURVES = {  # 8-shard AdamW runs wherever they exist (036, 031, 032, 042); d=256 below 44M from 015 (2-shard,
+            # <0.2 passes, negligible repetition)
     256: curve([R / "015" / f"d256-base-{b}.jsonl" for b in ("0.5x", "2x")] + [R / "015/d256-lr0.00225-adamw.jsonl"]
                + [R / "042/d256-adamw-88M.jsonl", R / "042/d256-adamw-176M.jsonl"]),
-    384: curve([R / "026" / f"adamw-{n}.jsonl" for n in ("12M", "25M", "50M", "100M")]
-               + [R / "029/adamw-200M.jsonl", R / "031/adamw-400M.jsonl", R / "031/adamw-800M.jsonl"]),
-    576: curve([R / "015" / f"d576-base-{b}.jsonl" for b in ("0.5x", "2x")]
-               + [R / "015/d576-lr0.0005-adamw.jsonl", R / "032/d576-450M.jsonl"]),
+    384: curve([R / "036" / f"d384-adamw-{n}.jsonl" for n in ("12M", "25M", "50M", "100M", "200M")]
+               + [R / "031/adamw-400M.jsonl", R / "031/adamw-800M.jsonl"]),
+    576: curve([R / "036" / f"d576-adamw-{n}.jsonl" for n in ("56M", "112M", "225M")] + [R / "032/d576-450M.jsonl"]),
 }
 
 
@@ -64,4 +64,5 @@ show("d=256 recipe", [fin(R / "033" / f"d256-4m{s}.jsonl") for s in SEEDS], 256)
 show("d=384 recipe", [fin(R / "033/repro-4m.jsonl"), fin(R / "036/recipe-4m@s1.jsonl"), fin(R / "036/recipe-4m@s2.jsonl")], 384)
 show("d=384 recipe, 100M tokens", [fin(R / "033/recipe-100M.jsonl")], 384)
 show("d=384 recipe, 200M tokens (031)", [fin(R / "031/recipe-200M.jsonl")], 384)
+show("d=384 recipe, 100M, 2-shard (029)", [fin(R / "029/recipe-100M.jsonl")], 384)
 show("d=576 recipe", [fin(R / "033" / f"d576-4m{s}.jsonl") for s in SEEDS], 576)

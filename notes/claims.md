@@ -9,9 +9,9 @@ Several Claude sessions work in this repo at once. Before creating `experiments/
 | 037 | lever session (CPLM) | 4-gram over-encoding | MacBook Pro (moved: Mac mini out of memory) | running |
 | 038 | lever session (CPLM) | CPLM copy-paste head | MacBook Pro | running |
 | 039 | lever session (CPLM) | reserved: n-gram rows into attention values | | reserved |
-| 040 | README / headline session | d=256 recipe seeds, d=384 recipe at 100M tokens, 8-shard set | MacBook Pro | running |
+| 040 | README / headline session | d=256 recipe seeds, d=384 recipe at 100M tokens, 8-shard set | MacBook Pro | done |
 | 041 | MoE / table session | table training: per-row bias correction, tables in the tst phase | | claimed |
-| 042 | README / headline session | d=256 AdamW extension | Mac mini | running |
+| 042 | README / headline session | d=256 AdamW extension | Mac mini | done |
 
 Next free: 043.
 

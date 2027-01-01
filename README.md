@@ -7,7 +7,7 @@ Research into making neural-network training much more efficient: reaching the s
 ## Findings in brief
 
 1. **A stack of published and new levers reaches the loss of tuned AdamW with 4.0x fewer FLOPs and 3.1x less wall-clock** (d=384, 10.6M params, 50M tokens, 3 seeds; [details](#1-stacking-levers)). The baseline is AdamW with its LR swept and a full decay at every budget, measured out to 800M tokens and at three sizes, so the 4.0x is not extrapolated.
-2. **The speedup holds at ~4x with longer training and mostly holds with size.** With 2x longer training (100M tokens) it is ~4.1x against the best AdamW of any tested size at equal FLOPs. (Against the fixed d=384 baseline it looked like 4.9x, but at long horizons that baseline is overtrained; see method rule 4.) Across sizes it does not shrink: ~3.4x / ~4.1x / ~4.4x at d=256 / 384 / 576. (An earlier 2.86x at d=576 came from data repetition; see finding 3.)
+2. **The speedup grows with training length and does not shrink with size** (on unrepeated data, against the best AdamW of any tested size at equal FLOPs; some cells still 1 seed): d=384 ~3.9x at 50M tokens and **~5.0x at 100M**; d=256 4.8x (3 seeds); d=576 ~4.4x (3 seeds, beyond the largest AdamW run). An earlier "flat with training length" reading came from a run on a too-small, repeated data set (finding 3); comparing against a single fixed-size baseline overstates long-horizon speedups (method rule 4).
 3. **Most of the gain comes from cheap memory, not compute.** Hashed n-gram input tables (over-encoding) and value embeddings cost no FLOPs, and their gain keeps growing with table size up to the 4M rows (1.6B values) that fit in this laptop's memory. A row-wise RMSprop for the tables beats lazy Adam and needs a third of the memory. The tables dwarf the model: 1.6B values vs 14M dense parameters, 97x the stored values of the AdamW model at equal loss and 6.9 GB of training state. Charging their memory traffic at an H100's FLOPs-per-byte ratio cuts the 4.07x to **3.37x** ([`harness/scoreboard.py`](harness/scoreboard.py)).
 4. **Tuning the baseline changes the story.** An early pilot found the levers combining "21% better than multiplicatively"; with every cell's LR tuned that effect vanished: the default LR was too high for AdamW, and Muon tolerates high LRs better. Speedups here are all against the tuned baseline.
 5. **Compressing the backward pass doesn't work at this scale** (capped at ~1.2x; the backpropagated error signal is not low rank, [details](#2-where-is-the-waste-in-the-backward-pass)).
@@ -32,12 +32,12 @@ Research into making neural-network training much more efficient: reaching the s
 
 | Size | Table rows | Four-lever stack | Full stack |
 |---|---|---|---|
-| d=256, 4.7M | 4M | 2.74x | 3.40x |
+| d=256, 4.7M | 4M | 2.74x | 4.8x |
 | d=384, 10.6M | 4M | 3.03x | 4.04x |
-| d=384, 100M tokens (1 seed) | 4M | | ~4.1x vs best-size AdamW |
+| d=384, 100M tokens (1 seed) | 4M | | ~5.0x vs best-size AdamW |
 | d=576, 23.9M | 4M (MacBook Pro, 64 GB) | | ~4.4x |
 
-d=256 is against a curve that stops at 2x its base budget (extrapolated, likely low). d=576 is against AdamW measured to 450M tokens. The d=576 run used a second machine (M5 Max, 64 GB) because 4M rows don't fit in 16 GB at that width; a same-data check on both machines agreed to 0.001 nats.
+All on the 8-shard data set; d=256 against AdamW measured to 176M tokens, d=576 against AdamW measured to 450M tokens (the recipe is slightly past that point). The d=576 run used a second machine (M5 Max, 64 GB) because 4M rows don't fit in 16 GB at that width; a same-data check on both machines agreed to 0.001 nats.
 
 **What did not help** on top of the stack (each within noise or worse, 1–3 seeds): U-net skips, tail weight averaging, Engram-style re-injection of the n-gram memory, Muon weight decay and cautious decay, QK gain, logit softcap, Muon momentum warmup, top-k MLP activation caps, re-tuning the Muon LR or the superposition phase length. Removing token superposition costs 0.037 nats (it is worth ~1.18x inside the stack).
 
