@@ -51,3 +51,4 @@ show("d=576 2M (025, Mac mini)", [fin(R / "025" / f"d576-best{s}.jsonl") for s i
 show("d=576 2M (MBP)", [fin(R / "033/d576-2m.jsonl")], C576)
 show("d=576 4M (MBP)", [fin(R / "033" / f"d576-4m{s}.jsonl") for s in SEEDS], C576)
 show("d=576 8M (MBP)", [fin(R / "033/d576-8m.jsonl")], C576)
+show("d=576 2M (MBP, 2-shard set)", [fin(R / "033/d576-2m-2shard.jsonl")], C576)

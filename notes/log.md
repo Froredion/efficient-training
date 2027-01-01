@@ -496,3 +496,17 @@ Set up a second machine: `ericksons-macbook-pro` over Tailscale, repo in `~/gith
 - **Bandwidth costs ~17% of the speedup**, and the cost doesn't depend on table size (traffic is per row used, not per row stored), so the gain from more rows carries over in full. What grows with rows is memory: 16M rows is 26.6 GB of training state for a 14M-param model.
 - The bandwidth charge is a lower bound: random row gathers run well below peak HBM bandwidth, and tables bigger than one GPU's memory need sharding and all-to-all traffic. Both belong in the GPU stage.
 - params x is not a speedup. It says this recipe is a compute lever that buys loss with memory, like MoE, and at scale it should be compared at equal memory too.
+
+## 2027-01-02 — 034/035 (MacBook Pro): the machine gap is data repetition
+
+| d=576 recipe cell | machine | data | seeds | loss |
+|---|---|---|---|---|
+| 2M rows (025) | Mac mini | 2 shards (~237M tokens) | 3 | 3.3440 |
+| 2M rows | MBP | **2 shards** | 1 | **3.3450** |
+| 2M rows | MBP | 8 shards | 1 | 3.3031 |
+| 4M rows | MBP | 8 shards | 3 | 3.2948 |
+| 8M rows | MBP | 8 shards | 1 | 3.2974 |
+
+- **Same data, same loss across machines** (3.3450 vs 3.3440). The 0.042 gap is the 2-shard set: a d=576 run draws 197M tokens from 237M, and the recipe's 1.6B-value tables memorize repeated n-grams. Eval curves separate late (step 16k: 3.585 on 8 shards vs 3.601 on 2). AdamW is far less sensitive (030/031: 0.009 at 1.7 passes, d=384).
+- So 033's "0.052 gain from 4M rows at d=576" was mostly data: **same-machine 2M → 4M is −0.008**, as at d=384, and 8M adds nothing. The d=576 results from the Mac mini (020, 025) are depressed by repetition.
+- The 8-shard set also helps at d=384 (033 repro 3.5344 vs 024's 3.5405). Next: rebuild the AdamW curves and the recipe seeds on the 8-shard set (036, MBP) so every comparison shares data.
