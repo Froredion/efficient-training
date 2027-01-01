@@ -29,6 +29,12 @@ Stacking levers (016+; each off by default):
   --ngram-rows M       hashed bigram table gets M x vocab rows (default 1)
   --moe X,G            fine-grained MoE FFN (035): X x the dense FFN params in X*G experts of width 4d/G, top-G
                        token-choice routing with aux-loss-free balancing (--moe-balance); active FLOPs match dense
+  --oe-bc row          oe tables bias-correct from each row's touch count, not the global step (041); without it
+                       a row first touched late takes a ~4.5x-lr rowrms step. --oe-beta2 B, --oe-lr LR set the table
+                       optimizer's beta2 (0.95) and LR (default --embed-lr)
+  --oe-in-tst          train the oe tables during token superposition: each group's rows are mean-pooled before
+                       the projections (same FLOPs per position); --oe-mix-ramp F ramps their share 0 -> K/(1+K)
+                       over the first F of the tst phase
 
     .venv/bin/python harness/train2.py --name base
 """
@@ -214,11 +220,13 @@ class OverEncoder(nn.Module):
     leaf tensors (`leaves`), and `step` updates just those rows (Adam moments of untouched rows are left
     alone, as in TF LazyAdam). Dense gradients over millions of rows made a step ~8x slower."""
 
-    def __init__(self, d, m, n, k, opt="adam"):
+    def __init__(self, d, m, n, k, opt="adam", bc="global"):
         """opt: "adam" (lazy Adam, 12 bytes per table value) or "rowrms" (lazy row-wise RMSprop: no first
-        moment, one second-moment scalar per row, ~4 bytes per table value)."""
+        moment, one second-moment scalar per row, ~4 bytes per table value).
+        bc: bias correction from the "global" step count (so a row first touched late takes a boosted step:
+        ~4.5x lr for rowrms, ~0.45x for Adam) or from each "row"'s own touch count (no boost; 4 bytes/row)."""
         super().__init__()
-        self.m, self.n, self.k, self.opt = m, n, k, opt
+        self.m, self.n, self.k, self.opt, self.bc = m, n, k, opt, bc
         w = d // (k * (n - 1))
         self.sizes = [m + 2 * j for j in range(k * (n - 1))]
         for j, sz in enumerate(self.sizes):
@@ -228,6 +236,8 @@ class OverEncoder(nn.Module):
                 self.register_buffer(f"exp_sq{j}", torch.zeros(sz, w))
             else:
                 self.register_buffer(f"exp_sq{j}", torch.zeros(sz, 1))
+            if bc == "row":
+                self.register_buffer(f"touch{j}", torch.zeros(sz, 1))
         self.projs = nn.ModuleList(nn.Linear(w, d, bias=False) for _ in self.sizes)
         for p in self.projs:
             nn.init.normal_(p.weight, std=w ** -0.5)
@@ -240,8 +250,11 @@ class OverEncoder(nn.Module):
             g = g + F.pad(idx[:, :-s], (s, 0)) * VOCAB ** s
         return g
 
-    def forward(self, idx):
+    def forward(self, idx, group=1):
+        """idx: (B, T*group) raw tokens. With group > 1 (token superposition) each position's gathered rows
+        are mean-pooled over its group before the projections, so the FLOPs per position are unchanged."""
         train = self.training and torch.is_grad_enabled()
+        B = idx.size(0)
         self.stash = []
         out = 0
         for i in range(2, self.n + 1):
@@ -257,6 +270,8 @@ class OverEncoder(nn.Module):
                     e = rows[inv]
                 else:
                     e = table[h]
+                if group > 1:
+                    e = e.view(B, -1, group, e.size(-1)).mean(2)
                 out = out + self.projs[t](e)
         return out
 
@@ -271,6 +286,11 @@ class OverEncoder(nn.Module):
         for t, u, rows in self.stash:
             if rows.grad is None:
                 continue
+            if self.bc == "row":  # per-row step counts
+                n = getattr(self, f"touch{t}")
+                nu = n[u] + 1
+                n[u] = nu
+                c1, c2 = 1 - b1 ** nu, 1 - b2 ** nu
             if self.opt == "rowrms":
                 v = getattr(self, f"exp_sq{t}")
                 vu = v[u].mul_(b2).add_(rows.grad.square().mean(1, keepdim=True), alpha=1 - b2)
@@ -294,6 +314,7 @@ class GPT(nn.Module):
         self.ngram_n = VOCAB * ngram_rows
         self.tok = nn.Embedding(VOCAB, d)
         self.oe = OverEncoder(d, *oe) if oe else None
+        self.oe_in_tst, self.oe_share = False, None  # tables on during token superposition; ramped mix share
         self.blocks = nn.ModuleList(Block(d, heads, moe) for _ in range(layers))
         self.copy = copy  # CPLM copy-paste head (arXiv 2610.19247): None, "self" or "next"
         self.head = nn.Linear(d, VOCAB + (1 if copy else 0), bias=False)  # extra row = <copy> logit
@@ -347,14 +368,17 @@ class GPT(nn.Module):
         """idx: (B, T*group). With group>1 each position is the mean embedding of `group` tokens."""
         B = idx.size(0)
         x = self.tok(idx)
-        if self.oe is not None and group == 1:
-            mem = self.oe(idx) / (self.oe.k * (self.oe.n - 1))
-            x = (x + self.oe.k * (self.oe.n - 1) * mem) / (1 + self.oe.k * (self.oe.n - 1))
         if group > 1:
             x = x.view(B, -1, group, self.d).mean(2)
+        oe_on = self.oe is not None and (group == 1 or self.oe_in_tst)
+        if oe_on:  # x = (1-a)*tok + a*mem; a = K/(1+K) (K tables) unless oe_share ramps it
+            K = self.oe.k * (self.oe.n - 1)
+            mem = self.oe(idx, group) / K
+            a = K / (1 + K) if self.oe_share is None else self.oe_share
+            x = (1 - a) * x + a * mem
         T = x.size(1)
         cos, sin = self.rope_cache(T, idx.device)
-        if not (self.oe is not None and group == 1):
+        if not oe_on:
             mem = None
         bigram = None
         if self.ngram is not None and group == 1:
@@ -554,6 +578,14 @@ def main():
     p.add_argument("--merge", type=float, default=None, help="EMA beta")
     p.add_argument("--oe", default=None, help="M,N,K over-encoding")
     p.add_argument("--oe-opt", default="adam", choices=("adam", "rowrms"), help="optimizer for the oe tables")
+    p.add_argument("--oe-bc", default="global", choices=("global", "row"),
+                   help="oe bias correction from the global step or from each row's own touch count")
+    p.add_argument("--oe-beta2", type=float, default=0.95, help="second-moment beta of the oe table optimizer")
+    p.add_argument("--oe-lr", type=float, default=None, help="oe table LR (default: --embed-lr)")
+    p.add_argument("--oe-in-tst", action="store_true",
+                   help="train the oe tables during token superposition (rows mean-pooled over each group)")
+    p.add_argument("--oe-mix-ramp", type=float, default=0.0,
+                   help="with --oe-in-tst: ramp the table share 0 -> K/(1+K) over this fraction of the tst phase")
     p.add_argument("--topk", type=float, default=None, help="kept fraction of MLP activations")
     p.add_argument("--topk-anneal", type=float, default=0.0, help="ramp kept fraction 1 -> topk over this share of steps")
     p.add_argument("--topk-ste", action="store_true")
@@ -600,13 +632,16 @@ def main():
     heads = max(1, args.d // 64)
 
     grow_step = int(args.steps * args.grow) if args.grow else 0
-    oe = tuple(int(float(v)) for v in args.oe.split(",")) + (args.oe_opt,) if args.oe else None
+    oe = tuple(int(float(v)) for v in args.oe.split(",")) + (args.oe_opt, args.oe_bc) if args.oe else None
     model = GPT(args.d, args.layers // 2 if grow_step else args.layers, heads, args.ngram,
                 args.ngram_rows, args.qk_gain, args.softcap, oe, args.value_res, args.pko,
                 args.x0_shortcut, args.ve, args.unet,
                 tuple(int(i) for i in args.inject.split(",") if i),
                 tuple(int(v) for v in args.moe.split(",")) + (args.moe_balance,) if args.moe else None,
                 args.copy, args.copy_dim).to(device)
+    if args.oe_in_tst:
+        assert args.oe and args.tst, "--oe-in-tst needs --oe and --tst"
+        model.oe_in_tst = True
     opts = build_optimizers(model, args)
     tst_s, tst_steps = 1, 0
     if args.tst:
@@ -684,6 +719,10 @@ def main():
             for b in model.blocks:
                 b.topk, b.topk_ste = frac, args.topk_ste
         group = tst_s if step < tst_steps else 1
+        if args.oe_mix_ramp and model.oe is not None:
+            K = model.oe.k * (model.oe.n - 1)
+            ramp = max(1, int(tst_steps * args.oe_mix_ramp))
+            model.oe_share = K / (1 + K) * min(1.0, step / ramp) if step < ramp else None
         T = seq_len(step, args.seq, seqwarm_steps)
         B = positions // T
         x, y = train.batch(B, T * group, device)
@@ -697,7 +736,7 @@ def main():
         for o in opts:
             o.step(); o.zero_grad(set_to_none=True)
         if model.oe is not None:
-            model.oe.step(args.embed_lr * m)
+            model.oe.step((args.oe_lr or args.embed_lr) * m, betas=(0.9, args.oe_beta2))
         if args.merge is not None:
             with torch.no_grad():
                 if ema is None:

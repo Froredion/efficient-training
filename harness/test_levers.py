@@ -416,6 +416,65 @@ def test_copy_modes_put_mass_on_the_right_tokens():
     assert p0[5].item() > 0.999, "self at t=0 can only copy x_0"
 
 
+def test_oe_default_mix_unchanged():
+    """The refactored mix (1-a)*tok + a*mem equals the original (tok + K*mem)/(1+K)."""
+    torch.manual_seed(8)
+    m = GPT(D, L, H, oe=(1000, 3, 2)).eval()
+    x = torch.randint(0, VOCAB, (2, 10))
+    K = m.oe.k * (m.oe.n - 1)
+    want = (m.tok(x) + m.oe(x)) / (1 + K)
+    got = []
+    h = m.blocks[0].register_forward_pre_hook(lambda mod, args: got.append(args[0]))
+    m(x); h.remove()
+    assert torch.allclose(got[0], want, atol=1e-6)
+
+
+def test_oe_in_tst_pools_rows_causal_and_trains_tables():
+    torch.manual_seed(9)
+    oe = OverEncoder(D, 1000, 3, 2).eval()
+    x = torch.randint(0, VOCAB, (2, 12))
+    assert torch.allclose(oe(x, 4), oe(x).view(2, 3, 4, D).mean(2), atol=1e-6), "pool before project is exact"
+    m = GPT(D, L, H, oe=(1000, 3, 2)).eval()
+    m.oe_in_tst = True
+    x2 = x.clone(); x2[:, 9] = (x2[:, 9] + 1) % VOCAB  # token in group 2
+    o, o2 = m(x, group=4), m(x2, group=4)
+    assert torch.allclose(o[:, :2], o2[:, :2], atol=1e-5) and not torch.allclose(o[:, 2], o2[:, 2]), "causal over groups"
+    m.oe_in_tst = False
+    off = m(x, group=4)
+    m.oe_in_tst, m.oe_share = True, 0.0
+    assert torch.allclose(m(x, group=4), off, atol=1e-6), "share 0 = tables off"
+    m.oe_share = None
+    m.train()
+    tst_loss(m(x, group=4), x, 4).backward()
+    assert m.oe.stash and all(r.grad is not None and r.grad.abs().sum() > 0 for _, _, r in m.oe.stash)
+
+
+def test_oe_row_bias_correction_removes_late_first_touch_boost():
+    torch.manual_seed(10)
+    idx = torch.randint(0, VOCAB, (2, 6))
+    steps = {}
+    for bc in ("global", "row"):
+        torch.manual_seed(11)
+        oe = OverEncoder(D, 50, 2, 1, opt="rowrms", bc=bc).train()
+        oe.t = 99  # as if 99 steps went by without touching these rows
+        t0 = oe.table0.clone()
+        oe(idx).square().sum().backward()
+        g, u = oe.stash[0][2].grad.clone(), oe.stash[0][1]
+        oe.step(1e-2)
+        steps[bc] = ((t0[u] - oe.table0[u]) / (1e-2 * g / g.square().mean(1, keepdim=True).sqrt())).mean().item()
+    assert abs(steps["row"] - 1) < 1e-3, steps                 # first touch: a unit-rms step
+    assert abs(steps["global"] - (0.05 / (1 - 0.95 ** 100)) ** -0.5) < 1e-3, steps  # ~4.46x boost
+    # lazy Adam with per-row counts equals a fresh Adam step on a row first touched late
+    torch.manual_seed(12)
+    oe = OverEncoder(D, 50, 2, 1, bc="row").train()
+    oe.t = 99
+    t0 = oe.table0.clone()
+    oe(idx).square().sum().backward()
+    g, u = oe.stash[0][2].grad.clone(), oe.stash[0][1]
+    oe.step(1e-2)
+    assert torch.allclose(t0[u] - oe.table0[u], 1e-2 * g / (g.abs() + 1e-10), atol=1e-6), "Adam step 1 = lr*sign(g)"
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

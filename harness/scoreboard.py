@@ -61,7 +61,7 @@ def load(p):
 
 DEFAULTS = {"ngram": False, "ngram_rows": 1, "qk_gain": False, "softcap": None, "oe": None, "oe_opt": "adam",
             "value_res": False, "pko": False, "x0_shortcut": False, "ve": 0, "unet": False, "inject": "",
-            "tst": None, "vocab": None}  # flags older runs predate
+            "tst": None, "vocab": None, "oe_in_tst": False}  # flags older runs predate
 
 
 def build(cfg):
@@ -94,8 +94,9 @@ def account(cfg, summ):
     traffic = tokens * d * (1 + cfg["ve"]) * TRAFFIC["dense_adam"]
     if cfg["ngram"]:
         traffic += (positions - tst_pos) * d * TRAFFIC["dense_adam"]
-    if m.oe is not None:  # k*(n-1) tables of width d/(k*(n-1)): d values per position
-        traffic += (positions - tst_pos) * m.oe.table0.size(1) * len(m.oe.sizes) * TRAFFIC[
+    if m.oe is not None:  # k*(n-1) tables of width d/(k*(n-1)): d values per position (per token in tst if on)
+        uses = tokens if cfg["oe_in_tst"] else positions - tst_pos  # in tst each position pools `group` rows
+        traffic += uses * m.oe.table0.size(1) * len(m.oe.sizes) * TRAFFIC[
             "lazy_adam" if cfg["oe_opt"] == "adam" else "rowrms"]
     return {"dense": dense, "tables": emb + oe_vals, "total": dense + emb + oe_vals, "state_gb": state / 1e9,
             "bytes": traffic, "bytes_per_pos": traffic / positions, "flops": summ["flops"],
