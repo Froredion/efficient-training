@@ -6,7 +6,7 @@ import torch
 import torch.nn.functional as F
 from torch.utils.flop_counter import FlopCounterMode
 
-from train2 import GPT, VOCAB, Loader, Muon, OverEncoder, grow, seq_len, topk_act, tst_loss
+from train2 import GPT, VOCAB, Loader, MoEFFN, Muon, OverEncoder, grow, newton_schulz, seq_len, topk_act, tst_loss
 
 torch.manual_seed(0)
 D, L, H = 64, 4, 2
@@ -309,6 +309,74 @@ def test_inject_noop_at_init_causal_flops_and_muon():
     args = argparse.Namespace(muon=True, muon_lr=0.01, muon_wd=0.0, cwd=False, normuon=False, embed_lr=0.01, lr=0.003)
     muon_ids = {id(p) for p in build_optimizers(b, args)[0].param_groups[0]["params"]}
     assert id(b.blocks[1].inj_k.weight) in muon_ids and id(b.blocks[2].inj_v.weight) in muon_ids
+
+
+def test_moe_x1_g1_equals_dense_ffn():
+    dense = GPT(D, L, H).eval()
+    moe = GPT(D, L, H, moe=(1, 1, 1e-3)).eval()
+    sd = {k: v for k, v in dense.state_dict().items()}
+    for i in range(L):
+        sd[f"blocks.{i}.out.weight"] = torch.randn(D, 4 * D) * 0.02
+    dense.load_state_dict(sd)
+    m = moe.state_dict()
+    for k in m:
+        if k in sd:
+            m[k] = sd[k]
+    for i in range(L):
+        m[f"blocks.{i}.moe.fc"] = sd[f"blocks.{i}.fc.weight"][None]
+        m[f"blocks.{i}.moe.out"] = sd[f"blocks.{i}.out.weight"][None]
+    moe.load_state_dict(m)
+    x = torch.randint(0, VOCAB, (2, 16))
+    assert torch.allclose(dense(x), moe(x), atol=1e-5), "one expert with gate 1 must be the dense FFN"
+    assert moe.flops_per_position(16) == dense.flops_per_position(16) + 6 * L * D * 1  # + router d*E
+
+
+def test_moe_router_gets_gradient_even_at_g1():
+    """The first pilot renormalised gates over the chosen experts, so at G=1 the gate was exactly 1 and the
+    router never learned. The detached-sum normalisation keeps the forward value and gives a gradient."""
+    for X, G in ((4, 1), (4, 4), (2, 16)):
+        m = MoEFFN(D, X, G)
+        torch.nn.init.normal_(m.out, std=0.02)
+        x = torch.randn(2, 8, D)
+        idx, g = m.route(x.view(-1, D))
+        assert torch.allclose(g.sum(-1), torch.full((16,), float(G))), "gates sum to G"
+        assert all(len(set(r.tolist())) == G for r in idx), "distinct experts"
+        m(x).square().sum().backward()
+        assert m.gate.weight.grad.abs().sum() > 0, f"dead router at X={X} G={G}"
+
+
+def test_moe_balancing_bias_evens_load():
+    torch.manual_seed(1)
+    m = MoEFFN(D, 8, 1, balance_rate=1e-2)
+    with torch.no_grad():
+        m.gate.weight[0] += 1.0  # skew: expert 0 wins far too often
+    x = torch.randn(512, D)
+    m.route(x); before, _ = m.load_stats()
+    for _ in range(300):
+        m.route(x)
+    m.load_stats()
+    m.route(x); after, _ = m.load_stats()
+    assert after < before / 2 and after < 2.0, (before, after)
+
+
+def test_moe_is_causal_and_muon_per_expert():
+    m = GPT(D, L, H, moe=(4, 4, 1e-3)).eval()
+    for b in m.blocks:
+        torch.nn.init.normal_(b.moe.out, std=0.02)
+    x = torch.randint(0, VOCAB, (1, 12)); x2 = x.clone(); x2[0, 7] = (x2[0, 7] + 1) % VOCAB
+    assert torch.allclose(m(x)[:, :7], m(x2)[:, :7], atol=1e-5)
+    Gm = torch.randn(5, 12, 7)
+    batched = newton_schulz(Gm)
+    assert torch.allclose(batched, torch.stack([newton_schulz(g) for g in Gm]), atol=1e-6)
+    import argparse
+    from train2 import build_optimizers
+    a = argparse.Namespace(muon=True, muon_lr=0.02, muon_wd=0.0, cwd=False, normuon=True, embed_lr=1e-2, lr=1e-3, wd=0.1)
+    mu, ad = build_optimizers(m, a)
+    mids = {id(p) for g in mu.param_groups for p in g["params"]}
+    assert id(m.blocks[0].moe.fc) in mids and id(m.blocks[0].moe.gate.weight) not in mids
+    assert sum(len(g["params"]) for o in (mu, ad) for g in o.param_groups) == len(list(m.parameters()))
+    m.train(); m(x).float().square().mean().backward()
+    mu.step()  # batched Muon + NorMuon on 3-D experts runs
 
 
 if __name__ == "__main__":

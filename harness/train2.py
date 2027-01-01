@@ -27,6 +27,8 @@ Stacking levers (016+; each off by default):
   --qk-gain            learnable per-head scale on the normalized queries (init 1)
   --softcap C          output logits -> C * tanh(logits / C)
   --ngram-rows M       hashed bigram table gets M x vocab rows (default 1)
+  --moe X,G            fine-grained MoE FFN (035): X x the dense FFN params in X*G experts of width 4d/G, top-G
+                       token-choice routing with aux-loss-free balancing (--moe-balance); active FLOPs match dense
 
     .venv/bin/python harness/train2.py --name base
 """
@@ -83,16 +85,75 @@ def rope(x, cos, sin):
     return torch.stack((x1 * cos - x2 * sin, x1 * sin + x2 * cos), dim=-1).flatten(-2)
 
 
+class MoEFFN(nn.Module):
+    """Fine-grained token-choice MoE FFN at matched active compute (Krajewski-style granularity).
+
+    expand X = routed FFN params / dense FFN params; granularity G = routed experts active per token.
+    E = X*G experts of hidden width 4d/G, top-G, so the active hidden width stays 4d.
+    Selection: top-G of router logits plus a DeepSeek-V3 aux-loss-free balancing bias (selection only).
+    Gates: sigmoid scores over the chosen experts, divided by their *detached* sum, times G. Forward, the
+    gates sum to G (mean 1, the dense FFN's output scale); backward, each score still gets a gradient,
+    including at G=1, where renormalising through the sum makes the gate identically 1 and the router dead
+    (the bug in the first pilot, branch moe-expert-sweep).
+    Experts are 3-D weights (E, w, d) so Muon orthogonalises each expert separately; the router stays on AdamW.
+    Computed dense-then-masked: exact, but wall-clock pays for all E experts (the FLOP count does not)."""
+
+    def __init__(self, d, expand, gran, balance_rate=1e-3):
+        super().__init__()
+        self.d, self.G, self.E = d, gran, expand * gran
+        self.w = 4 * d // gran
+        assert self.w * gran == 4 * d, "granularity must divide 4d"
+        self.fc = nn.Parameter(torch.randn(self.E, self.w, d) * d ** -0.5)
+        self.out = nn.Parameter(torch.zeros(self.E, d, self.w))
+        self.gate = nn.Linear(d, self.E, bias=False)
+        nn.init.normal_(self.gate.weight, std=0.02)
+        self.register_buffer("bias", torch.zeros(self.E))
+        self.register_buffer("load", torch.zeros(self.E))  # tokens per expert since the last reset
+        self.balance_rate = balance_rate
+
+    def route(self, x):
+        """x: (N, d) -> idx (N, G) distinct experts, gates (N, G) summing to G."""
+        logits = self.gate(x).float()
+        _, idx = (logits.detach() + self.bias).topk(self.G, -1)
+        s = torch.sigmoid(logits.gather(1, idx))
+        g = s / s.sum(-1, keepdim=True).detach() * self.G
+        if self.training:
+            with torch.no_grad():
+                load = torch.zeros(self.E, device=x.device).scatter_add_(
+                    0, idx.flatten(), torch.ones(idx.numel(), device=x.device))
+                self.load += load
+                self.bias += self.balance_rate * torch.sign(load.mean() - load)
+        return idx, g.to(x.dtype)
+
+    def forward(self, x):
+        B, T, C = x.shape
+        x = x.reshape(-1, C)
+        idx, g = self.route(x)
+        mask = torch.zeros(x.size(0), self.E, device=x.device, dtype=g.dtype).scatter(1, idx, g)
+        h = F.relu(x @ self.fc.to(x.dtype).flatten(0, 1).T).square().view(-1, self.E, self.w) * mask[:, :, None]
+        y = h.flatten(1) @ self.out.to(x.dtype).permute(1, 0, 2).flatten(1).T
+        return y.view(B, T, C)
+
+    def load_stats(self):
+        """(max/mean load, share of experts under 10% of the mean) since the last call; resets the count."""
+        m = self.load.mean().item()
+        r = (self.load.max().item() / m, (self.load < 0.1 * m).float().mean().item()) if m > 0 else (None, None)
+        self.load.zero_()
+        return r
+
+
 class Block(nn.Module):
-    def __init__(self, d, heads):
+    def __init__(self, d, heads, moe=None):
         super().__init__()
         self.heads = heads
         self.qkv = nn.Linear(d, 3 * d, bias=False)
         self.proj = nn.Linear(d, d, bias=False)
-        self.fc = nn.Linear(d, 4 * d, bias=False)
-        self.out = nn.Linear(4 * d, d, bias=False)
+        self.moe = MoEFFN(d, *moe) if moe else None
+        if self.moe is None:
+            self.fc = nn.Linear(d, 4 * d, bias=False)
+            self.out = nn.Linear(4 * d, d, bias=False)
+            nn.init.zeros_(self.out.weight)
         nn.init.zeros_(self.proj.weight)
-        nn.init.zeros_(self.out.weight)
         self.topk, self.topk_ste, self.active = 1.0, False, None  # active: nonzero MLP share at last eval
         self.qk_gain = None
         self.vlam = None   # value residual: v <- lam*v + (1-lam)*v1 (layers after the first)
@@ -137,6 +198,8 @@ class Block(nn.Module):
             q, k = rope(q, cos, sin), rope(k, cos, sin)
         y = F.scaled_dot_product_attention(q, k, v, is_causal=True)
         x = x + self.proj(y.transpose(1, 2).reshape(B, T, C))
+        if self.moe is not None:
+            return x + self.moe(F.rms_norm(x, (C,))), v_out
         h = F.relu(self.fc(F.rms_norm(x, (C,)))).square()
         h = topk_act(h, self.topk, self.topk_ste)
         if not self.training:
@@ -224,19 +287,20 @@ class OverEncoder(nn.Module):
 
 class GPT(nn.Module):
     def __init__(self, d, layers, heads, ngram=False, ngram_rows=1, qk_gain=False, softcap=None, oe=None,
-                 value_res=False, pko=False, x0_shortcut=False, ve=0, unet=False, inject=()):
+                 value_res=False, pko=False, x0_shortcut=False, ve=0, unet=False, inject=(), moe=None):
         super().__init__()
         self.d, self.heads, self.softcap, self.pko = d, heads, softcap, pko
         self.ngram_n = VOCAB * ngram_rows
         self.tok = nn.Embedding(VOCAB, d)
         self.oe = OverEncoder(d, *oe) if oe else None
-        self.blocks = nn.ModuleList(Block(d, heads) for _ in range(layers))
+        self.blocks = nn.ModuleList(Block(d, heads, moe) for _ in range(layers))
         self.head = nn.Linear(d, VOCAB, bias=False)
         nn.init.normal_(self.tok.weight, std=0.02)
         nn.init.normal_(self.head.weight, std=0.02)
         for b in self.blocks:
             nn.init.normal_(b.qkv.weight, std=d ** -0.5)
-            nn.init.normal_(b.fc.weight, std=d ** -0.5)
+            if b.moe is None:
+                nn.init.normal_(b.fc.weight, std=d ** -0.5)
             if qk_gain:
                 b.enable_qk_gain()
             b.pko = pko
@@ -318,6 +382,7 @@ class GPT(nn.Module):
         """Training FLOPs (fwd+bwd) per position: 6 * matmul params + attention (Kaplan-style)."""
         n = sum(p.numel() for name, p in self.named_parameters()
                 if p.dim() == 2 and not name.startswith(("tok", "ngram", "x0_lam", "ve.")))
+        n += sum(2 * 4 * self.d * self.d for b in self.blocks if b.moe is not None)  # active experts
         return 6 * n + 12 * len(self.blocks) * self.d * T
 
 
@@ -354,15 +419,16 @@ def tst_loss(logits, x, group):
 
 # ---------------------------------------------------------------- optimizers
 def newton_schulz(G, steps=5):
+    """Orthogonalise the last two dims; a leading dim (MoE experts) is a batch of separate matrices."""
     a, b, c = 3.4445, -4.7750, 2.0315
-    X = G.bfloat16() / (G.norm() + 1e-7)
-    tr = X.size(0) > X.size(1)
+    X = G.bfloat16() / (G.norm(dim=(-2, -1), keepdim=True) + 1e-7)
+    tr = X.size(-2) > X.size(-1)
     if tr:
-        X = X.T
+        X = X.mT
     for _ in range(steps):
-        A = X @ X.T
+        A = X @ X.mT
         X = a * X + (b * A + c * A @ A) @ X
-    return (X.T if tr else X).to(G.dtype)
+    return (X.mT if tr else X).to(G.dtype)
 
 
 class Muon(torch.optim.Optimizer):
@@ -380,23 +446,27 @@ class Muon(torch.optim.Optimizer):
                 buf.mul_(g["momentum"]).add_(p.grad)
                 upd = newton_schulz(p.grad.add(buf, alpha=g["momentum"]))
                 if g["normuon"]:  # NorMuon: per-row (output neuron) second moment, same Frobenius norm
-                    vr = self.state[p].setdefault("vrow", torch.zeros(p.size(0), 1, device=p.device))
-                    vr.mul_(g["beta2"]).add_(upd.square().mean(1, keepdim=True), alpha=1 - g["beta2"])
+                    vr = self.state[p].setdefault("vrow", torch.zeros(*p.shape[:-1], 1, device=p.device))
+                    vr.mul_(g["beta2"]).add_(upd.square().mean(-1, keepdim=True), alpha=1 - g["beta2"])
                     n = upd / (vr.sqrt() + 1e-8)
-                    upd = n * (upd.norm() / (n.norm() + 1e-12))
+                    nd = (-2, -1)
+                    upd = n * (upd.norm(dim=nd, keepdim=True) / (n.norm(dim=nd, keepdim=True) + 1e-12))
                 if g["wd"] and g["cautious"]:
                     p.sub_(p * (upd * p > 0), alpha=g["lr"] * g["wd"])
                 elif g["wd"]:
                     p.mul_(1 - g["lr"] * g["wd"])
-                p.add_(upd, alpha=-g["lr"] * max(1.0, p.size(0) / p.size(1)) ** 0.5)
+                p.add_(upd, alpha=-g["lr"] * max(1.0, p.size(-2) / p.size(-1)) ** 0.5)
 
 
 def build_optimizers(model, args):
-    hidden = [p for n, p in model.named_parameters() if p.dim() == 2 and n.startswith("blocks.")]
+    # hidden: block matrices and 3-D expert weights; MoE routers stay on AdamW (frontier practice)
+    hidden = [p for n, p in model.named_parameters()
+              if p.dim() in (2, 3) and n.startswith("blocks.") and ".moe.gate." not in n]
     embed = [model.tok.weight] + ([model.ngram.weight] if model.ngram is not None else []) + (
         [e.weight for e in model.ve] if model.ve is not None else [])
+    hid = {id(p) for p in hidden}
     other = [p for n, p in model.named_parameters()
-             if not (p.dim() == 2 and n.startswith("blocks.")) and not n.startswith(("tok", "ngram", "ve."))]
+             if id(p) not in hid and not n.startswith(("tok", "ngram", "ve."))]
     adam = lambda groups: torch.optim.AdamW(groups, betas=(0.9, 0.95), eps=1e-10)
     if args.muon:
         return [Muon(hidden, lr=args.muon_lr, wd=args.muon_wd, cautious=args.cwd, normuon=args.normuon),
@@ -458,6 +528,10 @@ def main():
     p.add_argument("--inject", default="", help="comma list of block indices that re-inject the oe memory (Engram-style)")
     p.add_argument("--tail-avg", type=float, default=0.0, help="evaluate the final model as the uniform "
                    "average of weights over this last share of steps")
+    p.add_argument("--moe", default=None, help="X,G: fine-grained MoE FFN, X x dense FFN params, G experts "
+                   "of width 4d/G active per token (active compute matched to dense)")
+    p.add_argument("--moe-balance", type=float, default=0.03, help="aux-loss-free balancing bias step per "
+                   "optimizer step (DeepSeek-V3 uses 1e-3 over far more steps; 1e-3 leaves experts dead at 6k steps)")
     p.add_argument("--eval-every", type=int, default=100)
     p.add_argument("--eval-batches", type=int, default=20)
     p.add_argument("--seed", type=int, default=0)
@@ -484,7 +558,8 @@ def main():
     model = GPT(args.d, args.layers // 2 if grow_step else args.layers, heads, args.ngram,
                 args.ngram_rows, args.qk_gain, args.softcap, oe, args.value_res, args.pko,
                 args.x0_shortcut, args.ve, args.unet,
-                tuple(int(i) for i in args.inject.split(",") if i)).to(device)
+                tuple(int(i) for i in args.inject.split(",") if i),
+                tuple(int(v) for v in args.moe.split(",")) + (args.moe_balance,) if args.moe else None).to(device)
     opts = build_optimizers(model, args)
     tst_s, tst_steps = 1, 0
     if args.tst:
@@ -515,6 +590,7 @@ def main():
     log = open(out / f"{args.name}.jsonl", "w")
     log.write(json.dumps({"type": "config", **vars(args), "device": device,
                           "params": sum(p.numel() for p in model.parameters()),
+                          "flops_per_position": model.flops_per_position(args.seq),
                           "oe_table_params": sum(model.oe.sizes) * model.oe.table0.size(1) if model.oe is not None else 0}) + "\n")
     flops = tokens = 0
     t0, train_time = time.perf_counter(), 0.0
@@ -538,6 +614,10 @@ def main():
             rec = {"type": "eval", "step": step, "val_loss": round(vl, 4), "flops": flops,
                    "tokens": tokens, "seconds": round(train_time, 1), "layers": len(model.blocks),
                    "mlp_active": active}
+            ls = [b.moe.load_stats() for b in model.blocks if b.moe is not None]
+            if ls and ls[0][0] is not None:
+                rec["moe_max_load"] = round(max(l[0] for l in ls), 3)   # worst layer, max/mean tokens per expert
+                rec["moe_dead"] = round(sum(l[1] for l in ls) / len(ls), 4)  # experts under 10% of mean load
             log.write(json.dumps(rec) + "\n"); log.flush()
             print(f"step {step:5d}  val {vl:.4f}  flops {flops:.3e}  {train_time:6.0f}s", flush=True)
             t0 = time.perf_counter()
