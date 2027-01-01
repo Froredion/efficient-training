@@ -1,10 +1,10 @@
-"""Experiment 036: headline cells on the 8-shard set (MacBook Pro), against the best-size AdamW envelope.
+"""Experiments 036 + 040: headline cells on the 8-shard set (MacBook Pro), against the best-size AdamW envelope.
 
 Envelope: all AdamW runs at d=256 (015), d=384 (026/029/031) and d=576 (015/032), taking for each loss the
 fewest FLOPs any size needs (each size's curve interpolated log-log, then the minimum). AdamW's own
 repetition cost on the 2-shard set is small (031: 0.009 nats at 1.7 passes).
 
-    .venv/bin/python harness/analyze_036.py
+    .venv/bin/python harness/analyze_040.py
 """
 import json, statistics as st
 from pathlib import Path
@@ -60,7 +60,7 @@ def show(name, rs, d):
 
 print(f"{'cell (8-shard set)':<30}{'loss':>8}{'sd':>8}{'envelope':>9}{'same size':>11}  seeds")
 show("d=256 recipe", [fin(R / "033" / f"d256-4m{s}.jsonl") for s in SEEDS], 256)
-show("d=384 recipe", [fin(R / "033" / f"repro-4m{s}.jsonl") for s in SEEDS], 384)
+show("d=384 recipe", [fin(R / "033/repro-4m.jsonl"), fin(R / "036/recipe-4m@s1.jsonl"), fin(R / "036/recipe-4m@s2.jsonl")], 384)
 show("d=384 recipe, 100M tokens", [fin(R / "033/recipe-100M.jsonl")], 384)
 show("d=384 recipe, 200M tokens (031)", [fin(R / "031/recipe-200M.jsonl")], 384)
 show("d=576 recipe", [fin(R / "033" / f"d576-4m{s}.jsonl") for s in SEEDS], 576)
