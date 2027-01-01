@@ -97,10 +97,12 @@ class MoEFFN(nn.Module):
     expand X = routed FFN params / dense FFN params; granularity G = routed experts active per token.
     E = X*G experts of hidden width 4d/G, top-G, so the active hidden width stays 4d.
     Selection: top-G of router logits plus a DeepSeek-V3 aux-loss-free balancing bias (selection only).
-    Gates: sigmoid scores over the chosen experts, divided by their *detached* sum, times G. Forward, the
-    gates sum to G (mean 1, the dense FFN's output scale); backward, each score still gets a gradient,
-    including at G=1, where renormalising through the sum makes the gate identically 1 and the router dead
-    (the bug in the first pilot, branch moe-expert-sweep).
+    Gates (true gradients throughout): G>=2, DeepSeek-V3 style, sigmoid scores renormalised over the chosen
+    experts, times G, so they sum to G (mean 1, the dense FFN's output scale). G=1, Switch style, E * softmax
+    prob of the chosen expert (about 1 at init): renormalising a single sigmoid makes the gate identically 1
+    and the router dead, the bug in the first pilot (branch moe-expert-sweep). A detached-sum normalisation
+    was tried and diverged at ~2.4k steps: its biased gradient grows the router logits without bound (log 035).
+    The balancing bias is re-centred after each update, so only its spread moves.
     Experts are 3-D weights (E, w, d) so Muon orthogonalises each expert separately; the router stays on AdamW.
     Computed dense-then-masked: exact, but wall-clock pays for all E experts (the FLOP count does not)."""
 
@@ -121,14 +123,18 @@ class MoEFFN(nn.Module):
         """x: (N, d) -> idx (N, G) distinct experts, gates (N, G) summing to G."""
         logits = self.gate(x).float()
         _, idx = (logits.detach() + self.bias).topk(self.G, -1)
-        s = torch.sigmoid(logits.gather(1, idx))
-        g = s / s.sum(-1, keepdim=True).detach() * self.G
+        if self.G == 1:
+            g = logits.softmax(-1).gather(1, idx) * self.E
+        else:
+            s = torch.sigmoid(logits.gather(1, idx))
+            g = s / s.sum(-1, keepdim=True) * self.G
         if self.training:
             with torch.no_grad():
                 load = torch.zeros(self.E, device=x.device).scatter_add_(
                     0, idx.flatten(), torch.ones(idx.numel(), device=x.device))
                 self.load += load
                 self.bias += self.balance_rate * torch.sign(load.mean() - load)
+                self.bias -= self.bias.mean()
         return idx, g.to(x.dtype)
 
     def forward(self, x):
@@ -608,8 +614,8 @@ def main():
                    "average of weights over this last share of steps")
     p.add_argument("--moe", default=None, help="X,G: fine-grained MoE FFN, X x dense FFN params, G experts "
                    "of width 4d/G active per token (active compute matched to dense)")
-    p.add_argument("--moe-balance", type=float, default=0.03, help="aux-loss-free balancing bias step per "
-                   "optimizer step (DeepSeek-V3 uses 1e-3 over far more steps; 1e-3 leaves experts dead at 6k steps)")
+    p.add_argument("--moe-balance", type=float, default=0.01, help="aux-loss-free balancing bias step per "
+                   "optimizer step, on the logit scale (035: 1e-3 leaves experts dead early, 0.03 churns routing)")
     p.add_argument("--eval-every", type=int, default=100)
     p.add_argument("--eval-batches", type=int, default=20)
     p.add_argument("--seed", type=int, default=0)

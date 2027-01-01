@@ -333,13 +333,14 @@ def test_moe_x1_g1_equals_dense_ffn():
 
 def test_moe_router_gets_gradient_even_at_g1():
     """The first pilot renormalised gates over the chosen experts, so at G=1 the gate was exactly 1 and the
-    router never learned. The detached-sum normalisation keeps the forward value and gives a gradient."""
+    router never learned. G=1 now uses a Switch-style softmax gate."""
     for X, G in ((4, 1), (4, 4), (2, 16)):
         m = MoEFFN(D, X, G)
         torch.nn.init.normal_(m.out, std=0.02)
         x = torch.randn(2, 8, D)
         idx, g = m.route(x.view(-1, D))
-        assert torch.allclose(g.sum(-1), torch.full((16,), float(G))), "gates sum to G"
+        if G > 1:
+            assert torch.allclose(g.sum(-1), torch.full((16,), float(G)), atol=1e-5), "gates sum to G"
         assert all(len(set(r.tolist())) == G for r in idx), "distinct experts"
         m(x).square().sum().backward()
         assert m.gate.weight.grad.abs().sum() > 0, f"dead router at X={X} G={G}"
