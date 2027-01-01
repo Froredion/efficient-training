@@ -30,7 +30,7 @@ def curve(paths):
 
 CURVES = {
     256: curve([R / "015" / f"d256-base-{b}.jsonl" for b in ("0.5x", "2x")] + [R / "015/d256-lr0.00225-adamw.jsonl"]
-               + [R / "041/d256-adamw-88M.jsonl", R / "041/d256-adamw-176M.jsonl"]),
+               + [R / "042/d256-adamw-88M.jsonl", R / "042/d256-adamw-176M.jsonl"]),
     384: curve([R / "026" / f"adamw-{n}.jsonl" for n in ("12M", "25M", "50M", "100M")]
                + [R / "029/adamw-200M.jsonl", R / "031/adamw-400M.jsonl", R / "031/adamw-800M.jsonl"]),
     576: curve([R / "015" / f"d576-base-{b}.jsonl" for b in ("0.5x", "2x")]
