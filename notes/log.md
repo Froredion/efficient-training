@@ -527,3 +527,18 @@ AdamW d=576 at 450M tokens (032, 8-shard): 3.3101.
 - **Corrected d=576 result: ~4.4x vs AdamW** (4M rows, 3 seeds, 8-shard; slightly past AdamW's last d=576 point). 025's 2.86x and 020's d=576 numbers were deflated by repetition. With this, the speedup does **not** shrink with size: ~3.4x (d=256, 2-shard, 22M tokens, little repetition), ~4.1–4.3x (d=384), ~4.4x (d=576).
 - Same-machine 2M → 4M at d=576 is −0.008, like d=384; 8M adds nothing. Table size saturates at ~4M rows at both widths for these token budgets.
 - d=384 at 50M tokens on the 2-shard set likely lost a little too (033's 8-shard repro was 0.006 lower). 036 reruns the main d=384 and d=256 cells on the 8-shard set.
+
+## 2027-01-02 — 040 + 042: headline cells on the 8-shard set — the speedup does grow with training length
+
+040 (MacBook Pro): d=256 recipe seeds 0–2 and the d=384 recipe at 100M tokens, 8-shard set. 042 (Mac mini): d=256 AdamW at 88M (3.8303) and 176M (3.7414) tokens, 8-shard. AdamW curves now come from 8-shard runs wherever they exist (036 d=384 12M–200M and d=576 56M/112M; 031 400M/800M; 032 d=576 450M; 042); AdamW itself is 0.002–0.010 nats better on the 8-shard set. Analysis `harness/analyze_040.py`; "envelope" = the fewest FLOPs any measured AdamW size (d=256/384/576) needs for that loss.
+
+| recipe cell | loss | **vs best-size AdamW** | vs same-size AdamW | seeds |
+|---|---|---|---|---|
+| d=256 | 3.7910 ± 0.0092 | **4.79x** | 5.38x | 3 |
+| d=384, 50M tokens | 3.5344 | **3.94x** | 3.94x | 1 (036 adds 2) |
+| d=384, 100M tokens | 3.3991 | **4.98x** | 7.99x | 1 |
+| d=384, 100M tokens, 2-shard set (029) | 3.4387 | 3.84x | 4.93x | 1 |
+| d=576 | 3.2948 ± 0.0024 | beyond all AdamW runs | 4.39x | 3 |
+
+- **Correction to 031:** the "flat ~4.1x with training length" conclusion rested on 029's 100M-token recipe run, which used the 2-shard set; repetition cost it 0.040 nats (3.4387 vs 3.3991). On unrepeated data the speedup against the best-size AdamW **grows from ~3.9x at 50M tokens to ~5.0x at 100M**. The fixed-size overtraining effect from 031 is real too: same-size numbers (8.0x) still overstate.
+- d=384 at 50M is one seed (3.5344, vs 3.5405 ± 0.0032 on the 2-shard set); 036's seeds 1–2 will settle it.
