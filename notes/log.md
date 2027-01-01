@@ -542,3 +542,24 @@ AdamW d=576 at 450M tokens (032, 8-shard): 3.3101.
 
 - **Correction to 031:** the "flat ~4.1x with training length" conclusion rested on 029's 100M-token recipe run, which used the 2-shard set; repetition cost it 0.040 nats (3.4387 vs 3.3991). On unrepeated data the speedup against the best-size AdamW **grows from ~3.9x at 50M tokens to ~5.0x at 100M**. The fixed-size overtraining effect from 031 is real too: same-size numbers (8.0x) still overstate.
 - d=384 at 50M is one seed (3.5344, vs 3.5405 ± 0.0032 on the 2-shard set); 036's seeds 1–2 will settle it.
+
+## 2027-01-02 — 035: fine-grained MoE with a working router — about parity with dense at this scale
+
+d=384 × 6, 25M tokens, AdamW only, 2-shard set (same as the 026 curve it is scored against; ~0.1 passes, no repetition issue). `--moe X,G`: routed FFN params X = 4x dense in 4G experts of width 4d/G, top-G token-choice routing, so active FLOPs match dense (+ router, +1%). 1 seed per cell. Analysis `harness/analyze_035.py`, results `runs/035/RESULTS.txt`.
+
+| cell | LR | loss | vs tuned dense AdamW | max/mean load |
+|---|---|---|---|---|
+| dense (026) | 7.5e-4 | 4.0518 | 1.00x | |
+| G=1 (4 experts, top-1) | 7.5e-4 | 4.1886 | 0.75x | 1.01 |
+| G=4 | 7.5e-4 | 4.0408 | 1.03x | 1.02 |
+| G=16 | 7.5e-4 | 4.0390 | 1.03x | 1.03 |
+| G=64 (256 experts) | 7.5e-4 | 4.0548 | 0.96x | 1.05 |
+| G=16 | 1.5e-3 | **4.0246** | **1.07x** | 1.04 |
+| G=16 | 3.75e-4 | 4.1262 | 0.85x | 1.03 |
+
+- **Router bugs, fixed.** The first pilot (branch `moe-expert-sweep`) renormalised sigmoid gates over the chosen experts, so at G=1 the gate was identically 1 and the router got no gradient (G=1 lost 0.43 nats); its 1e-3 balancing step also left experts unused early. A first fix divided by a *detached* gate sum: its biased gradient grew the router logits without bound, and with a 0.03 balancing step the bias spread reached ~9 and churned routing; gradient norm went 0.6 → 5,600 at ~2.4k steps and G=1/G=4 diverged (logs in `/Volumes/KINGSTON/scratch/035-detached-gate`). Now: true gradients (DeepSeek-V3 sigmoid renormalised for G≥2, Switch E·softmax for G=1), bias re-centred each step at 0.01. Gradient norms match dense (~0.46 vs 0.52) and every cell balances to max/mean ≤1.05 with no dead experts.
+- **MoE is about parity with dense here**: 1.03x at G=4/16 at the dense LR, 1.07x with 2x the LR. Seed sd is ~0.009 nats (log 007), so only G=1 (worse) and the LR effect are clearly outside noise. This is at the bottom of Ling's predicted 1.1–1.5x at ~2e15 FLOPs (`notes/frontier/sparsity.md`), and consistent with Abnar et al. (dense near-optimal below ~500M total params).
+- **MoE wants a higher LR than dense** (loss still falling at 1.5e-3; dense's optimum is 7.5e-4), as Tian et al. 2609.08690 predict. The optimum may be above 1.5e-3.
+- Granularity: G=4 ≈ G=16 > G=64 ≫ G=1. Too fine (experts of width 24) hurts at this size.
+- Wall-clock is not comparable: experts are computed dense-then-masked (~2.2x dense seconds per step on MPS).
+- **Next:** a frontier-like baseline for the stack is MoE (G=4–16, probably plus a shared expert) + Muon, LR swept per cell with more than one seed. At this scale MoE itself adds little, so the question it answers is whether the table levers keep their gain on top of it.

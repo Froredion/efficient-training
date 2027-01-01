@@ -134,7 +134,7 @@ These may add ~1.0x on the loss/FLOP board but cut the 3–6 runs per cell we sp
 
 | Lever | Why it could be big | Ceiling | Effort |
 |---|---|---|---|
-| **Working fine-grained MoE** (the branch's router is broken) | Under FLOPs-only accounting, extra expert params are free. Fine-grained leverage is already >1 at tiny compute (Krajewski 2402.07871 [V per sparsity.md]). Our budget is ~3e15 FLOPs, so extrapolated leverage is modest | 1.1–1.5x | L |
+| **Working fine-grained MoE** (router fixed in 035: ~1.03–1.07x at d=384, 25M tokens, AdamW, 1 seed) | Under FLOPs-only accounting, extra expert params are free. Fine-grained leverage is already >1 at tiny compute (Krajewski 2402.07871 [V per sparsity.md]). Our budget is ~3e15 FLOPs, so extrapolated leverage is modest | 1.1–1.5x | L |
 | **Per-layer gated n-gram tables (N-gram PLE)** | The one table design whose multiplier rises with scale: 1.53x → 1.62x, 299M → 1B [V per sparsity.md]. A natural follow-on if rank 1 works | 1.1–1.3x | M |
 | **Model shape** (depth vs width, head dim 64 vs 128) | We fixed 6 layers. Small models are often better deep and thin (MobileLLM [R]) | 1.0–1.1x, but a baseline fix, not a lever | S (sweep) |
 
