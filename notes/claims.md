@@ -6,7 +6,7 @@ Several Claude sessions work in this repo at once. Before creating `experiments/
 |---|---|---|---|---|
 | 035 | MoE / table session | fine-grained MoE granularity | Mac mini | running |
 | 036 | lever session (CPLM) | AdamW d=384/d=576 curves + recipe seeds on the 8-shard set | MacBook Pro | running |
-| 037 | lever session (CPLM) | 4-gram over-encoding | Mac mini | running |
+| 037 | lever session (CPLM) | 4-gram over-encoding | MacBook Pro (moved: Mac mini out of memory) | running |
 | 038 | lever session (CPLM) | CPLM copy-paste head | MacBook Pro | running |
 | 039 | lever session (CPLM) | reserved: n-gram rows into attention values | | reserved |
 | 040 | README / headline session | d=256 recipe seeds, d=384 recipe at 100M tokens, 8-shard set | MacBook Pro | running |

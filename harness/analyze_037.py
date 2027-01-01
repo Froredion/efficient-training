@@ -1,11 +1,12 @@
-"""Experiment 037: 4-gram over-encoding vs the 3-gram recipe, both on the 8-shard set (Mac mini, d=384).
+"""Experiment 037: 4-gram over-encoding vs the 3-gram recipe, both on the 8-shard set (MacBook Pro, d=384).
 
     .venv/bin/python harness/analyze_037.py
 """
 import json, statistics as st
 from pathlib import Path
 
-R = Path(__file__).resolve().parent.parent / "runs" / "037"
+RR = Path(__file__).resolve().parent.parent / "runs"
+R = RR / "037"
 
 
 def losses(name):
@@ -17,7 +18,8 @@ def losses(name):
     return out
 
 
-ref, oe4 = losses("ref-8shard"), losses("oe4gram")
+ref = [json.loads(l)["final_val_loss"] for p in (RR / "033/repro-4m.jsonl", RR / "036/recipe-4m@s1.jsonl", RR / "036/recipe-4m@s2.jsonl") if p.exists() for l in open(p) if '"summary"' in l]
+oe4 = losses("oe4gram")
 for n, v in (("ref (3-gram)", ref), ("4-gram", oe4)):
     if v:
         print(f"{n:<14}{st.mean(v):.4f}" + (f" +- {st.stdev(v):.4f}" if len(v) > 1 else "") + f"  ({len(v)} seeds)")
