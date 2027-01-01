@@ -379,6 +379,43 @@ def test_moe_is_causal_and_muon_per_expert():
     mu.step()  # batched Muon + NorMuon on 3-D experts runs
 
 
+def test_copy_head_normalised_causal_and_off_in_tst():
+    for mode in ("self", "next"):
+        torch.manual_seed(6)
+        m = GPT(D, L, H, copy=mode, copy_dim=16).eval()
+        for blk in m.blocks:
+            torch.nn.init.normal_(blk.proj.weight, std=0.1); torch.nn.init.normal_(blk.out.weight, std=0.1)
+        x = torch.randint(0, VOCAB, (2, 10))
+        lp = m(x)
+        assert lp.shape == (2, 10, VOCAB)
+        assert torch.allclose(lp.exp().sum(-1), torch.ones(2, 10), atol=1e-4), "mixture must be a distribution"
+        assert causal_ok(m), mode
+        assert m(torch.randint(0, VOCAB, (2, 12)), group=4).shape == (2, 3, VOCAB), "copy head off in tst"
+    base = GPT(D, L, H)
+    m = GPT(D, L, H, copy="next", copy_dim=16)
+    extra = 6 * (D + 2 * D * 16) + 12 * 16 * 16
+    assert m.flops_per_position(16) - base.flops_per_position(16) == extra
+
+
+def test_copy_modes_put_mass_on_the_right_tokens():
+    """A large <copy> logit and a muted sink: all mass goes to the pointer. "self" copies the tokens at
+    positions <= t, "next" the tokens right after positions < t."""
+    torch.manual_seed(7)
+    m = GPT(D, 1, H, copy="next", copy_dim=16).eval()
+    with torch.no_grad():
+        m.cp_sink.fill_(-30.0)
+    x = torch.tensor([[5, 9, 7, 5, 11]])
+    h = torch.randn(1, 5, D)
+    logits = torch.zeros(1, 5, VOCAB + 1); logits[..., VOCAB] = 30.0
+    p = m.copy_mix(h, logits, x)[0, 4].exp()
+    assert abs(p[[9, 7, 5, 11]].sum().item() - 1) < 1e-3, "next: followers of taus 0..3"
+    m.copy = "self"
+    p = m.copy_mix(h, logits, x)[0, 4].exp()
+    assert abs(p[[5, 9, 7, 11]].sum().item() - 1) < 1e-3, "self: tokens at taus 0..4"
+    p0 = m.copy_mix(h, logits, x)[0, 0].exp()
+    assert p0[5].item() > 0.999, "self at t=0 can only copy x_0"
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

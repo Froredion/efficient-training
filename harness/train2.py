@@ -287,14 +287,23 @@ class OverEncoder(nn.Module):
 
 class GPT(nn.Module):
     def __init__(self, d, layers, heads, ngram=False, ngram_rows=1, qk_gain=False, softcap=None, oe=None,
-                 value_res=False, pko=False, x0_shortcut=False, ve=0, unet=False, inject=(), moe=None):
+                 value_res=False, pko=False, x0_shortcut=False, ve=0, unet=False, inject=(), moe=None,
+                 copy=None, copy_dim=128):
         super().__init__()
         self.d, self.heads, self.softcap, self.pko = d, heads, softcap, pko
         self.ngram_n = VOCAB * ngram_rows
         self.tok = nn.Embedding(VOCAB, d)
         self.oe = OverEncoder(d, *oe) if oe else None
         self.blocks = nn.ModuleList(Block(d, heads, moe) for _ in range(layers))
-        self.head = nn.Linear(d, VOCAB, bias=False)
+        self.copy = copy  # CPLM copy-paste head (arXiv 2610.19247): None, "self" or "next"
+        self.head = nn.Linear(d, VOCAB + (1 if copy else 0), bias=False)  # extra row = <copy> logit
+        if copy:
+            self.cp_q = nn.Linear(d, copy_dim, bias=False)
+            self.cp_k = nn.Linear(d, copy_dim, bias=False)
+            nn.init.normal_(self.cp_q.weight, std=d ** -0.5)
+            nn.init.normal_(self.cp_k.weight, std=d ** -0.5)
+            self.cp_gain = nn.Parameter(torch.tensor(1.0))   # learnable query gain (speedrun: logit blow-ups without)
+            self.cp_sink = nn.Parameter(torch.tensor(0.0))   # learned sink logit
         nn.init.normal_(self.tok.weight, std=0.02)
         nn.init.normal_(self.head.weight, std=0.02)
         for b in self.blocks:
@@ -373,17 +382,52 @@ class GPT(nn.Module):
                 v1 = v
             if self.skip_w is not None and i < L // 2:
                 skips.append(x)
-        logits = self.head(F.rms_norm(x, (self.d,)))
+        h = F.rms_norm(x, (self.d,))
+        logits = self.head(h)
         if self.softcap:
             logits = self.softcap * torch.tanh(logits / self.softcap)
-        return logits
+        if not self.copy:
+            return logits
+        if group > 1:  # tst phase: targets are token groups, the copy head is off
+            return logits[..., :VOCAB]
+        return self.copy_mix(h, logits, idx)
+
+    def copy_mix(self, h, logits, idx):
+        """Log of p = (1 - lam) p_LM + lam p_CP, lam = c (1 - s). c: softmax mass of the <copy> logit; p_LM: the
+        other V logits renormalised; p_CP: a pointer over earlier positions (plus a sink with mass s) whose
+        attention is scattered onto token ids. copy="self" copies the token at the position pointed to;
+        copy="next" copies the token that followed it (induction style), so position tau < t is eligible."""
+        B, T, _ = h.shape
+        lp = F.log_softmax(logits.float(), -1)
+        log_c, lp_lm = lp[..., VOCAB:], lp[..., :VOCAB] - torch.log1p(-lp[..., VOCAB:].exp().clamp(max=1 - 1e-6))
+        q = F.rms_norm(self.cp_q(h), (self.cp_q.out_features,)) * self.cp_gain
+        k = F.rms_norm(self.cp_k(h), (self.cp_k.out_features,))
+        sc = (q @ k.transpose(1, 2)).float() / self.cp_q.out_features ** 0.5          # (B, T, T)
+        tgt = idx
+        allowed = torch.ones(T, T, dtype=torch.bool, device=h.device).tril()          # tau <= t
+        if self.copy == "next":
+            allowed = allowed.tril(-1)                                                  # tau < t
+            tgt = torch.cat([idx[:, 1:], idx[:, -1:]], 1)                               # token after tau
+        sc = sc.masked_fill(~allowed, float("-inf"))
+        sink = self.cp_sink.float().expand(B, T, 1)
+        a = torch.softmax(torch.cat([sc, sink], -1), -1)                                # (B, T, T+1)
+        s = a[..., -1:]
+        p_cp = torch.zeros(B, T, VOCAB, device=h.device).scatter_add_(
+            2, tgt[:, None, :].expand(B, T, T), a[..., :T])                             # sums to 1 - s
+        p_cp = p_cp / (1 - s).clamp(min=1e-6)
+        log_lam = log_c + torch.log1p(-s.clamp(max=1 - 1e-6))
+        log_1m_lam = torch.log1p(-log_lam.exp().clamp(max=1 - 1e-6))
+        return torch.logaddexp(log_1m_lam + lp_lm, log_lam + torch.log(p_cp.clamp(min=1e-30)))
 
     def flops_per_position(self, T):
         """Training FLOPs (fwd+bwd) per position: 6 * matmul params + attention (Kaplan-style)."""
         n = sum(p.numel() for name, p in self.named_parameters()
                 if p.dim() == 2 and not name.startswith(("tok", "ngram", "x0_lam", "ve.")))
         n += sum(2 * 4 * self.d * self.d for b in self.blocks if b.moe is not None)  # active experts
-        return 6 * n + 12 * len(self.blocks) * self.d * T
+        att = 12 * len(self.blocks) * self.d * T
+        if self.copy:
+            att += 12 * self.cp_q.out_features * T  # pointer scores over T positions, fwd + bwd
+        return 6 * n + att
 
 
 def grow(small, layers):
@@ -525,6 +569,8 @@ def main():
     p.add_argument("--normuon", action="store_true", help="NorMuon per-row normalization after Newton-Schulz")
     p.add_argument("--ve", type=int, default=0, help="value-embedding tables (U-net patterned)")
     p.add_argument("--unet", action="store_true", help="gated U-net skips between mirrored blocks (zero init)")
+    p.add_argument("--copy", default=None, choices=("self", "next"), help="CPLM copy-paste head (what the pointer copies)")
+    p.add_argument("--copy-dim", type=int, default=128)
     p.add_argument("--inject", default="", help="comma list of block indices that re-inject the oe memory (Engram-style)")
     p.add_argument("--tail-avg", type=float, default=0.0, help="evaluate the final model as the uniform "
                    "average of weights over this last share of steps")
@@ -559,7 +605,8 @@ def main():
                 args.ngram_rows, args.qk_gain, args.softcap, oe, args.value_res, args.pko,
                 args.x0_shortcut, args.ve, args.unet,
                 tuple(int(i) for i in args.inject.split(",") if i),
-                tuple(int(v) for v in args.moe.split(",")) + (args.moe_balance,) if args.moe else None).to(device)
+                tuple(int(v) for v in args.moe.split(",")) + (args.moe_balance,) if args.moe else None,
+                args.copy, args.copy_dim).to(device)
     opts = build_optimizers(model, args)
     tst_s, tst_steps = 1, 0
     if args.tst:
