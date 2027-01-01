@@ -8,7 +8,7 @@ Research into making neural-network training much more efficient: reaching the s
 
 1. **A stack of published and new levers reaches the loss of tuned AdamW with 4.0x fewer FLOPs and 3.1x less wall-clock** (d=384, 10.6M params, 50M tokens, 3 seeds; [details](#1-stacking-levers)). The baseline is AdamW with its LR swept and a full decay at every budget, measured out to 800M tokens and at three sizes, so the 4.0x is not extrapolated.
 2. **The speedup holds at ~4x with longer training and mostly holds with size.** With 2x longer training (100M tokens) it is ~4.1x against the best AdamW of any tested size at equal FLOPs. (Against the fixed d=384 baseline it looked like 4.9x, but at long horizons that baseline is overtrained; see method rule 4.) Across sizes: 3.40x / 4.04x / 2.86x at d=256 / 384 / 576 (d=256 and d=576 against baseline curves extrapolated past their last point, which this study found *underestimates* speedups).
-3. **Most of the gain comes from cheap memory, not compute.** Hashed n-gram input tables (over-encoding) and value embeddings cost no FLOPs, and their gain keeps growing with table size up to the 4M rows (1.6B values) that fit in this laptop's memory. A row-wise RMSprop for the tables beats lazy Adam and needs a third of the memory. The tables dwarf the model (1.6B values vs 23M dense parameters), so a memory-aware scoreboard is the next honest step.
+3. **Most of the gain comes from cheap memory, not compute.** Hashed n-gram input tables (over-encoding) and value embeddings cost no FLOPs, and their gain keeps growing with table size up to the 4M rows (1.6B values) that fit in this laptop's memory. A row-wise RMSprop for the tables beats lazy Adam and needs a third of the memory. The tables dwarf the model: 1.6B values vs 14M dense parameters, 97x the stored values of the AdamW model at equal loss and 6.9 GB of training state. Charging their memory traffic at an H100's FLOPs-per-byte ratio cuts the 4.07x to **3.37x** ([`harness/scoreboard.py`](harness/scoreboard.py)).
 4. **Tuning the baseline changes the story.** An early pilot found the levers combining "21% better than multiplicatively"; with every cell's LR tuned that effect vanished: the default LR was too high for AdamW, and Muon tolerates high LRs better. Speedups here are all against the tuned baseline.
 5. **Compressing the backward pass doesn't work at this scale** (capped at ~1.2x; the backpropagated error signal is not low rank, [details](#2-where-is-the-waste-in-the-backward-pass)).
 
@@ -43,7 +43,7 @@ d=256 and d=576 are against curves that stop at 2x the base budget, so speedups 
 
 **Read these with care:**
 - **Tiny models, short runs.** Muon's gain shrinks with size (1.57x → 1.35x from d=256 to d=576), as published work also finds. The table gain held from d=256 to d=384 but fell at d=576 (partly the smaller table).
-- **Parameters.** The FLOPs metric counts lookups as free. The best stack holds 1.6B table values; at scale that is memory and bandwidth, not FLOPs.
+- **Parameters.** The FLOPs metric counts lookups as free. The best stack holds 1.6B table values; at scale that is memory and bandwidth, not FLOPs. [`harness/scoreboard.py`](harness/scoreboard.py) reports stored values, training memory and a bandwidth-charged speedup next to every FLOPs speedup: table traffic is ~81 KB per position at d=384, which costs 17% of the speedup at 295 FLOPs/byte (4.07x → 3.37x; 16M rows: 4.55x → 3.76x).
 - **Wall-clock is MPS-specific.** The stack spends ~1.3x AdamW's seconds per token here (Muon's Newton–Schulz, embedding gradients); a GPU will differ.
 
 ## 2. Where is the waste in the backward pass?
@@ -130,6 +130,5 @@ mkdir -p data/raw && curl -L https://raw.githubusercontent.com/karpathy/char-rnn
 
 ## Next
 
-- A memory-aware scoreboard (equal loss at equal total parameters or memory), since the tables are now most of the model.
 - Longer training: score the recipe at 200M tokens against larger AdamW models (d=576 at 450M tokens, d=768).
 - A GPU stage at 50M–300M parameters: does the stack's speedup hold, and does the table gain keep growing with rows (16M+) and size?

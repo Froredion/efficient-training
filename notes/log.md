@@ -481,3 +481,18 @@ Set up a second machine: `ericksons-macbook-pro` over Tailscale, repo in `~/gith
 - **Machine/data offset:** the repro is 0.006 below 024's 3-seed mean (3.5405 ± 0.0032), ~2 seed sd. Cause not separated (8-shard data, chip, or seed). MBP cells are compared with MBP references.
 - **d=384 tables are saturating:** 4M → 8M −0.006, 8M → 16M −0.002.
 - **d=576 gains much more from 4M rows** (−0.052 vs 2M) than d=384 did from the same doubling (~−0.008). 025's lower gain at d=576 was mostly the memory cap. One seed; 034 adds seeds, an MBP 2M reference and 8M rows.
+
+## 2027-01-01 — Parameter- and memory-aware scoreboard
+
+`harness/scoreboard.py` rebuilds each run's model on the meta device from its logged config and adds, next to the FLOPs speedup: dense (matmul) params, table values, training-state memory, bytes of table traffic per position, a **bandwidth-charged speedup** (each byte charged 295 FLOPs, an H100 SXM's bf16 peak / HBM bandwidth, for the run *and* the baseline curve, with the baseline's token embedding charged as sparse rows too), and stored values relative to the AdamW model reaching the same loss.
+
+| cell | loss | dense | tables | train GB | B/pos | FLOPs x | +bw x | params x |
+|---|---|---|---|---|---|---|---|---|
+| d=384 Muon+tst | 3.7243 | 13.8M | 3M | 0.2 | 24k | 1.48x | 1.44x | 1x |
+| d=384 4M rows (024, 3 seeds) | 3.5405 | 13.9M | 1620M | 6.9 | 81k | 4.07x | 3.37x | 97x |
+| d=384 16M rows (033) | 3.5263 | 13.9M | 6452M | 26.6 | 81k | 4.55x | 3.76x | 382x |
+| d=576 4M rows (033, 3 seeds) | 3.2948 | 28.9M | 2430M | 10.4 | 121k | 4.42x* | 3.82x* | beyond all baseline sizes |
+
+- **Bandwidth costs ~17% of the speedup**, and the cost doesn't depend on table size (traffic is per row used, not per row stored), so the gain from more rows carries over in full. What grows with rows is memory: 16M rows is 26.6 GB of training state for a 14M-param model.
+- The bandwidth charge is a lower bound: random row gathers run well below peak HBM bandwidth, and tables bigger than one GPU's memory need sharding and all-to-all traffic. Both belong in the GPU stage.
+- params x is not a speedup. It says this recipe is a compute lever that buys loss with memory, like MoE, and at scale it should be compared at equal memory too.
