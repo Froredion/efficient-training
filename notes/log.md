@@ -497,7 +497,7 @@ Set up a second machine: `ericksons-macbook-pro` over Tailscale, repo in `~/gith
 - The bandwidth charge is a lower bound: random row gathers run well below peak HBM bandwidth, and tables bigger than one GPU's memory need sharding and all-to-all traffic. Both belong in the GPU stage.
 - params x is not a speedup. It says this recipe is a compute lever that buys loss with memory, like MoE, and at scale it should be compared at equal memory too.
 
-## 2027-01-02 — 034/035 (MacBook Pro): the machine gap is data repetition
+## 2027-01-02 — 034 + 2-shard check (MacBook Pro): the machine gap is data repetition
 
 | d=576 recipe cell | machine | data | seeds | loss |
 |---|---|---|---|---|
