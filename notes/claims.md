@@ -4,7 +4,7 @@ Several Claude sessions work in this repo at once. Before creating `experiments/
 
 | NNN | owner (session) | what | machine | status |
 |---|---|---|---|---|
-| 035 | MoE / table session | fine-grained MoE granularity | Mac mini | running |
+| 035 | MoE / table session | fine-grained MoE granularity | Mac mini | done |
 | 036 | lever session (CPLM) | AdamW d=384/d=576 curves + recipe seeds on the 8-shard set | MacBook Pro | running |
 | 037 | lever session (CPLM) | 4-gram over-encoding | MacBook Pro (moved: Mac mini out of memory) | running |
 | 038 | lever session (CPLM) | CPLM copy-paste head | MacBook Pro | running |
@@ -12,9 +12,9 @@ Several Claude sessions work in this repo at once. Before creating `experiments/
 | 040 | README / headline session | d=256 recipe seeds, d=384 recipe at 100M tokens, 8-shard set | MacBook Pro | done |
 | 041 | MoE / table session | table training: per-row bias correction, tables in the tst phase | | claimed |
 | 042 | README / headline session | d=256 AdamW extension | Mac mini | done |
-
 | 043 | README / headline session | AdamW d=768 envelope (LR check at 100M, then 200M/400M) | MacBook Pro | running |
+| 044 | MoE / table session | the full recipe with fine-grained MoE (G=4/16, Muon LR 0.01/0.02) vs the recipe, d=384, 50M tokens | Mac mini | running |
 
-Next free: 044.
+Next free: 045.
 
 Shared-resource rules: no wall-clock numbers from a machine running more than one job. MacBook Pro (`ssh mbp`): start a job only with ≥40% memory free. Data: use `finewebedu-bpe8k-big` (8 shards) for anything ≥100M tokens; the 2-shard set costs the tables ~0.04 nats to repetition at d=576.
