@@ -15,7 +15,8 @@ Several Claude sessions work in this repo at once. Before creating `experiments/
 | 043 | README / headline session | AdamW d=768 envelope (LR check at 100M, then 200M/400M) | MacBook Pro | running |
 | 044 | MoE / table session | the full recipe with fine-grained MoE (G=4/16, Muon LR 0.01/0.02) vs the recipe, d=384, 50M tokens | Mac mini | done |
 | 045 | MoE / table session | MoE with and without the oe tables (recipe minus --oe, G=4/16), d=384, 50M tokens | Mac mini | running |
+| 046 | MoE / table session | MoE (G=4) inside the recipe at d=256 and d=576: size trend of MoE's effect | MacBook Pro | running |
 
-Next free: 046.
+Next free: 047.
 
 Shared-resource rules: no wall-clock numbers from a machine running more than one job. MacBook Pro (`ssh mbp`): start a job only with ≥40% memory free. Data: use `finewebedu-bpe8k-big` (8 shards) for anything ≥100M tokens; the 2-shard set costs the tables ~0.04 nats to repetition at d=576.
