@@ -28,6 +28,8 @@ Research into making neural-network training much more efficient: reaching the s
 | value embeddings + 1M rows | token-indexed tables added to attention values | 3.562 | 3.54x | 2.73x |
 | **4M rows, row-wise RMSprop tables** | one second-moment scalar per row, no momentum | **3.541** | **4.04x** | **3.13x** |
 
+This build-up ran on the original 2-shard data set against that set's AdamW curve, so every row shares one basis. Repeated data costs the tables a little (finding 3): on the 8-shard set the final row is 4.2x against the best AdamW of any size.
+
 **Against size and training length** (3 seeds; the tuned AdamW baseline is re-swept at every size):
 
 | Size | Table rows | Four-lever stack | Full stack |
