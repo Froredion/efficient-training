@@ -35,6 +35,8 @@ CURVES = {  # 8-shard AdamW runs wherever they exist (036, 031, 032, 042); d=256
     384: curve([R / "036" / f"d384-adamw-{n}.jsonl" for n in ("12M", "25M", "50M", "100M", "200M")]
                + [R / "031/adamw-400M.jsonl", R / "031/adamw-800M.jsonl"]),
     576: curve([R / "036" / f"d576-adamw-{n}.jsonl" for n in ("56M", "112M", "225M")] + [R / "032/d576-450M.jsonl"]),
+    768: curve([R / "043" / f"d768-lr{lr}-{n}.jsonl" for n in ("100M", "200M", "400M")])
+        if (lr := (R / "043/BEST.txt").read_text().split()[-1] if (R / "043/BEST.txt").exists() else None) else [],
 }
 
 
@@ -42,7 +44,7 @@ def envelope(L):
     """Fewest FLOPs any AdamW size needs for loss L; a size counts only if L is inside its measured range."""
     best = None
     for d, c in CURVES.items():
-        if min(l for _, l in c) <= L <= max(l for _, l in c):
+        if c and min(l for _, l in c) <= L <= max(l for _, l in c):
             f = flops_to_reach(c, L)
             best = f if best is None or f < best else best
     return best

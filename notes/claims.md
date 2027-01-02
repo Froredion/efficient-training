@@ -13,6 +13,8 @@ Several Claude sessions work in this repo at once. Before creating `experiments/
 | 041 | MoE / table session | table training: per-row bias correction, tables in the tst phase | | claimed |
 | 042 | README / headline session | d=256 AdamW extension | Mac mini | done |
 
-Next free: 043.
+| 043 | README / headline session | AdamW d=768 envelope (LR check at 100M, then 200M/400M) | MacBook Pro | running |
+
+Next free: 044.
 
 Shared-resource rules: no wall-clock numbers from a machine running more than one job. MacBook Pro (`ssh mbp`): start a job only with ≥40% memory free. Data: use `finewebedu-bpe8k-big` (8 shards) for anything ≥100M tokens; the 2-shard set costs the tables ~0.04 nats to repetition at d=576.
