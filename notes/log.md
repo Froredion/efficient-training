@@ -578,3 +578,20 @@ d=384 × 6, 25M tokens, AdamW only, 2-shard set (same as the 026 curve it is sco
 - **Correction to 040:** its 4.98x at 100M tokens interpolated the d=576 AdamW curve across a 112M → 450M gap, which overstated AdamW's cost there. With the 225M point the 100M-token speedup is 4.37x. The speedup grows only slightly with training length (4.22x → 4.37x), not to ~5x.
 - **Headline: 4.2–4.8x fewer FLOPs than the best AdamW of any tested size, at all three sizes, 3 seeds each**, on unrepeated data.
 - Lesson: an envelope interpolated across a wide gap can be as misleading as an extrapolated one. Score only against AdamW points that bracket the method's loss closely.
+
+## 2027-01-03 — 044: fine-grained MoE inside the full recipe hurts at d=384
+
+The recipe (d=384, 50M tokens, 4M-row tables, 8-shard set) with its dense FFN swapped for `--moe 4,G` (4x routed FFN params, active FLOPs matched, +1% router). Mac mini, one job at a time, 1 seed per cell. Analysis `harness/analyze_044.py`, results `runs/044/RESULTS.txt`.
+
+| cell | Muon LR | loss | Δ vs recipe | vs best d=384 AdamW (8-shard) |
+|---|---|---|---|---|
+| recipe-ref | 0.01 | 3.5311 | | 4.05x |
+| + MoE G=4 | 0.01 | 3.5482 | +0.017 | 3.62x |
+| + MoE G=16 | 0.01 | 3.5515 | +0.020 | 3.52x |
+| + MoE G=16 | 0.02 | 3.5643 | +0.033 | 3.26x |
+
+- recipe-ref reproduces 033's MBP run (3.5344) and 036's seeds (recipe sd ~0.003), so the MoE costs of 0.017–0.033 nats are well outside seed noise even at one seed.
+- **MoE does not stack with the recipe here.** Alone (035, AdamW, 25M tokens) it was ~parity to 1.07x; inside the recipe it costs ~0.12–0.2x of the speedup. Routing balanced fine (max/mean load ≤1.06).
+- **Higher Muon LR makes it worse,** the opposite of 035's AdamW finding. Per-expert orthogonalisation already gives each expert a full-size update on its small slice of tokens; a lower expert LR (or Muon's update scaled to expert width) is the untested direction.
+- Candidate explanations, none tested: (a) overlap with the tables: both add cheap parameters at near-zero FLOPs, and Over-tokenized's gain shrank on an MoE base (`notes/frontier/sparsity.md`); (b) experts see 1/X of the tokens in a 50M-token run, so each is undertrained; (c) the tst phase routes 4-token mean embeddings, whose routing may not transfer to single tokens (recipe-ref and the MoE cells diverge after the tst phase ends: 4.10 vs 4.14–4.16 at step 4000).
+- Consequence for the 10x goal: at this scale MoE is not a lever to add. The frontier question (do the tables survive an MoE base) needs MoE to win on its own first, i.e. larger compute; at Mac budgets the honest answer is "MoE ≈ dense, and it interferes with the stack".

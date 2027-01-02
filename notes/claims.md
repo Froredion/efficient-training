@@ -13,7 +13,7 @@ Several Claude sessions work in this repo at once. Before creating `experiments/
 | 041 | MoE / table session | table training: per-row bias correction, tables in the tst phase | | claimed |
 | 042 | README / headline session | d=256 AdamW extension | Mac mini | done |
 | 043 | README / headline session | AdamW d=768 envelope (LR check at 100M, then 200M/400M) | MacBook Pro | running |
-| 044 | MoE / table session | the full recipe with fine-grained MoE (G=4/16, Muon LR 0.01/0.02) vs the recipe, d=384, 50M tokens | Mac mini | running |
+| 044 | MoE / table session | the full recipe with fine-grained MoE (G=4/16, Muon LR 0.01/0.02) vs the recipe, d=384, 50M tokens | Mac mini | done |
 
 Next free: 045.
 

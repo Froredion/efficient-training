@@ -1,0 +1,5 @@
+cell                          loss  vs AdamW vs recipe  max load
+recipe-ref                  3.5311     4.05x     1.00x
+recipe-moe-G16              3.5515     3.52x        -      1.06
+recipe-moe-G4               3.5482     3.62x        -      1.05
+recipe-moe-G16-mlr0.02      3.5643     3.26x        -      1.05
