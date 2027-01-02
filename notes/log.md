@@ -563,3 +563,18 @@ d=384 × 6, 25M tokens, AdamW only, 2-shard set (same as the 026 curve it is sco
 - Granularity: G=4 ≈ G=16 > G=64 ≫ G=1. Too fine (experts of width 24) hurts at this size.
 - Wall-clock is not comparable: experts are computed dense-then-masked (~2.2x dense seconds per step on MPS).
 - **Next:** a frontier-like baseline for the stack is MoE (G=4–16, probably plus a shared expert) + Muon, LR swept per cell with more than one seed. At this scale MoE itself adds little, so the question it answers is whether the table levers keep their gain on top of it.
+
+## 2027-01-02 — 036 seeds + d=576 AdamW at 225M: headline settled, and a correction to 040
+
+036 (other session) finished: d=384 recipe seeds 1–2 on the 8-shard set (3.5285, 3.5167) and AdamW d=576 at 225M tokens (3.3926). Re-scored with `harness/analyze_040.py`:
+
+| recipe cell (8-shard set) | loss | vs best-size AdamW | seeds |
+|---|---|---|---|
+| d=256 | 3.7910 ± 0.0092 | **4.79x** | 3 |
+| d=384, 50M tokens | 3.5265 ± 0.0090 | **4.22x** | 3 |
+| d=384, 100M tokens | 3.3991 | **4.37x** | 1 |
+| d=576 | 3.2948 ± 0.0024 | ≥4.51x (same-size; beyond the largest AdamW run) | 3 |
+
+- **Correction to 040:** its 4.98x at 100M tokens interpolated the d=576 AdamW curve across a 112M → 450M gap, which overstated AdamW's cost there. With the 225M point the 100M-token speedup is 4.37x. The speedup grows only slightly with training length (4.22x → 4.37x), not to ~5x.
+- **Headline: 4.2–4.8x fewer FLOPs than the best AdamW of any tested size, at all three sizes, 3 seeds each**, on unrepeated data.
+- Lesson: an envelope interpolated across a wide gap can be as misleading as an extrapolated one. Score only against AdamW points that bracket the method's loss closely.

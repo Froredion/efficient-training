@@ -6,8 +6,8 @@ Research into making neural-network training much more efficient: reaching the s
 
 ## Findings in brief
 
-1. **A stack of published and new levers reaches the loss of tuned AdamW with 4.0x fewer FLOPs and 3.1x less wall-clock** (d=384, 10.6M params, 50M tokens, 3 seeds; [details](#1-stacking-levers)). The baseline is AdamW with its LR swept and a full decay at every budget, measured out to 800M tokens and at three sizes, so the 4.0x is not extrapolated.
-2. **The speedup grows with training length and does not shrink with size** (on unrepeated data, against the best AdamW of any tested size at equal FLOPs; some cells still 1 seed): d=384 ~3.9x at 50M tokens and **~5.0x at 100M**; d=256 4.8x (3 seeds); d=576 ~4.4x (3 seeds, beyond the largest AdamW run). An earlier "flat with training length" reading came from a run on a too-small, repeated data set (finding 3); comparing against a single fixed-size baseline overstates long-horizon speedups (method rule 4).
+1. **A stack of published and new levers reaches the loss of the best tuned AdamW baseline with 4.2–4.8x fewer FLOPs**, at all three model sizes tested (d=256/384/576, 4.7M–24M non-embedding params, 3 seeds each, [details](#1-stacking-levers)). The baseline is AdamW with its LR swept at every size and a full decay at every budget; "best" means the fewest FLOPs any of the three AdamW sizes needs for that loss, measured out to 800M tokens. Wall-clock on this laptop: 3.1x (d=384).
+2. **The speedup does not shrink with size and grows slightly with training length**: d=384 4.2x at 50M tokens, 4.4x at 100M (1 seed). Earlier readings of "flat" and "~5x" each came from a flawed baseline comparison (a repeated data set, and an AdamW curve interpolated across a wide gap); see method rules 3–4 and the log.
 3. **Most of the gain comes from cheap memory, not compute.** Hashed n-gram input tables (over-encoding) and value embeddings cost no FLOPs, and their gain keeps growing with table size up to the 4M rows (1.6B values) that fit in this laptop's memory. A row-wise RMSprop for the tables beats lazy Adam and needs a third of the memory. The tables dwarf the model: 1.6B values vs 14M dense parameters, 97x the stored values of the AdamW model at equal loss and 6.9 GB of training state. Charging their memory traffic at an H100's FLOPs-per-byte ratio cuts the 4.07x to **3.37x** ([`harness/scoreboard.py`](harness/scoreboard.py)).
 4. **Tuning the baseline changes the story.** An early pilot found the levers combining "21% better than multiplicatively"; with every cell's LR tuned that effect vanished: the default LR was too high for AdamW, and Muon tolerates high LRs better. Speedups here are all against the tuned baseline.
 5. **Compressing the backward pass doesn't work at this scale** (capped at ~1.2x; the backpropagated error signal is not low rank, [details](#2-where-is-the-waste-in-the-backward-pass)).
@@ -33,9 +33,9 @@ Research into making neural-network training much more efficient: reaching the s
 | Size | Table rows | Four-lever stack | Full stack |
 |---|---|---|---|
 | d=256, 4.7M | 4M | 2.74x | 4.8x |
-| d=384, 10.6M | 4M | 3.03x | 4.04x |
-| d=384, 100M tokens (1 seed) | 4M | | ~5.0x vs best-size AdamW |
-| d=576, 23.9M | 4M (MacBook Pro, 64 GB) | | ~4.4x |
+| d=384, 10.6M | 4M | 3.03x | 4.2x |
+| d=384, 100M tokens (1 seed) | 4M | | 4.4x |
+| d=576, 23.9M | 4M (MacBook Pro, 64 GB) | | ≥4.5x |
 
 All on the 8-shard data set; d=256 against AdamW measured to 176M tokens, d=576 against AdamW measured to 450M tokens (the recipe is slightly past that point). The d=576 run used a second machine (M5 Max, 64 GB) because 4M rows don't fit in 16 GB at that width; a same-data check on both machines agreed to 0.001 nats.
 
@@ -122,7 +122,7 @@ mkdir -p data/raw && curl -L https://raw.githubusercontent.com/karpathy/char-rnn
 
 1. **Report compute-to-target, not final loss alone.** Speedup = baseline compute at equal loss / method compute, with a baseline fully decayed at each budget.
 2. **Tune the baseline too,** at every size. A new method against an untuned baseline is the most common fake win in this field; it happened here (finding 4).
-3. **Measure the baseline curve past the method's loss.** Extrapolating it underestimated speedups by up to ~25% here (3.29x vs a measured 4.04x).
+3. **Measure the baseline curve close to the method's loss, on both sides.** Extrapolating it underestimated a speedup by ~25% here (3.29x vs 4.04x); interpolating across a wide gap overstated one by ~15% (4.98x vs 4.37x).
 4. **At long horizons, compare against the best baseline size, not one size.** A fixed-size baseline trained far past its compute-optimal length makes any method look better the longer it trains (here 4.9x vs a true ~4.1x).
 5. **Same eval batches for every run**, so loss differences aren't sampling noise.
 6. **Seeds before claims.** A gain under ~5% isn't believed until it holds across 3 seeds.
